@@ -124,8 +124,19 @@ def mutation(action, body, *, legacy=False):
         else:
             identifier(body["team_id"])
     elif action in ("releases", "yanks"):
+        if action == "releases" and not legacy:
+            optional += ("requires",)
         fields(body, ("day", "package", "version"), optional)
         package(body)
+        requirements = body.get("requires", [])
+        require(isinstance(requirements, list) and len(requirements) <= 10)
+        seen = {body["package"]}
+        for item in requirements:
+            fields(item, ("package", "range"))
+            package(item)
+            require(item["package"] not in seen)
+            seen.add(item["package"])
+            require(domain.valid_range(body.get("ecosystem", "plain"), item["range"]))
     elif action == "freezes":
         fields(body, ("deployment_id", "from", "until", "day"))
         identifier(body["deployment_id"])

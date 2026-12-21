@@ -30,6 +30,7 @@ class Fleet:
         self.used_tokens = set(self.callers)
         self.scans = {}
         self.releases = defaultdict(dict)
+        self.requires = defaultdict(dict)
         self.yanked = set()
         self.freezes = defaultdict(list)
         self.advisories = {}
@@ -147,7 +148,8 @@ class Fleet:
         if key in versions:
             conflict("already_released")
         versions[key] = body["version"]
-        return 201, {"release": {"ecosystem": pkg[0], **body}}
+        self.requires[pkg][key] = body.get("requires", [])
+        return 201, {"release": {"ecosystem": pkg[0], "requires": [], **body}}
 
     def post_yanks(self, _, body):
         pkg = package_id(body)
@@ -209,17 +211,20 @@ class Fleet:
                 self.deployments[did][field] = body[field]
         return 200, self.deployment(did)
 
+    def plan_inputs(self, day):
+        deployments = {did: {**dep, "frozen": self.frozen(did, day)}
+                       for did, dep in self.deployments.items()}
+        releases = {p: [text for key, text in versions.items() if (p, key) not in self.yanked]
+                    for p, versions in self.releases.items()}
+        exposures = [entry for group in self.open.values() for entry in group.values()]
+        return deployments, releases, self.advisories, exposures
+
     def post_plans(self, _, body):
         day, slots = body["day"], body["slots"]
         if day in self.planned:
             conflict("already_planned")
         upgrades = []
         if slots:
-            deployments = {did: {**dep, "frozen": self.frozen(did, day)}
-                           for did, dep in self.deployments.items()}
-            releases = {p: [text for key, text in versions.items() if (p, key) not in self.yanked]
-                        for p, versions in self.releases.items()}
-            exposures = [entry for group in self.open.values() for entry in group.values()]
-            upgrades = domain.make_plan(day, slots, deployments, releases, self.advisories, exposures)
+            upgrades = domain.make_plan(day, slots, *self.plan_inputs(day), requires=self.requires)
         self.planned.add(day)
         return 201, {"plan": {**body, "upgrades": upgrades}}
