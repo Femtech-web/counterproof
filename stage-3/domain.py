@@ -396,11 +396,12 @@ class _Selection:
         forced neighbour, so branch on the one with fewest options first.
         Within one deployment each new package costs one slot or rides free.
         """
-        def search(domains, p, mask, spare, left, first=None):
-            # Different versions often impose identical restrictions. Once
-            # a continuation fails, an equal or smaller budget cannot help.
-            failed = {}
+        # Different paths can reach identical residual constraints. Within
+        # one search, the number of remaining keys also determines the depth.
+        # A failed state stays impossible with an equal or smaller budget.
+        failed = {}
 
+        def search(domains, p, mask, spare, left, first=None):
             if not left:
                 return None
             paid = free.get(p, 0)
@@ -425,7 +426,7 @@ class _Selection:
                 if len(forced) >= left or sum(not (remaining[q] & free.get(q, 0))
                                               for q in forced) > available:
                     continue
-                signature = tuple(remaining.values())
+                signature = tuple(remaining.items())
                 if failed.get(signature, -1) >= available:
                     continue
                 q = min(forced, key=lambda key: remaining[key].bit_count())
@@ -433,11 +434,16 @@ class _Selection:
                 if more is not None:
                     more[p] = i
                     return more
-                failed[signature] = available
+                if len(failed) < 8192:
+                    failed[signature] = available
             return None
 
         mask = targets & self.domains.get(root, 0) & ~self.current[root]
-        return search(self.domains, root, mask, budget, limit, preferred) if mask else None
+        if not mask:
+            return None
+        answer = search(self.domains, root, mask, budget, limit, preferred)
+        failed.clear()  # Release large state keys before cyclic GC runs.
+        return answer
 
 
 def _eligible(dep, day):
