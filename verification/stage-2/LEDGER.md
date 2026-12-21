@@ -34,6 +34,8 @@ Interpretations (Verifier):
 | T14 | Yanks | plans never upgrade to yanked release; scan may report yanked | | OFF+V[yanks]+W | unverified |
 | T15 | Freezes | POST /freezes team(own)/ops, 201 echo; validation from>=day, until>=from; 404 other team | | OFF+V[freezes] | unverified |
 | T16 | Freezes | frozen day -> no upgrade of deployment; rule 4 not broken by frozen | | V[freezes]+W | unverified |
+| T23 | §9/§12 + stage 2 | yanks, freezes, ecosystems and their replays survive kill -9 | kill/start container, compare state, replay keys, effects persist | V[restart_s2] | unverified |
+| T24 | Starting policy / rule 3 | exposure with only yanked closers passed over; walk continues; upgrade names release as released | wren a (closer yanked) + wren b | V[policy_pass_over] | unverified |
 | T17 | Upgrades | import accepts stage-1 export; all plain; continues; completed responses replayed | export from stage-1 image, import into stage-2, replay + continue | V[upgrade_import] | unverified |
 | T18 | Dashboard | GET /dashboard no token, no external hosts, testids | HTML fetch; grep for http(s):// external refs; testids present | OFF+V[dashboard_static] | unverified |
 | T19 | Dashboard | open/refresh/error/select behaviour; first 50 rows; state text | browser (official harness) | OFF | unverified |
@@ -41,3 +43,5 @@ Interpretations (Verifier):
 | T21 | §2 | builds/runs from stage-2 Dockerfile, RUN.md | | V[build] | unverified |
 | S2-REG | §1–§14 | every stage-1 requirement still holds (plain) | check_s1.py --strip-plain | REG | unverified |
 | T22 | Official | shipped stage-2 harness + stage-1 regression; isolated final | harness --stage 2 | OFF | unverified |
+
+Pre-candidate note (21:50 WAT): main 89305be does not build from its own folder (stage-2/dashboard.html untracked; Dockerfile COPYs it). With that file added in a scratch copy outside the repo: check_s2 14/14, check_s1 --strip-plain 33/33. These runs count for no row.

@@ -19,6 +19,7 @@ import check_s1 as c1  # noqa: E402
 from check_s1 import FEED, SCAN, OPS, Fail, check, soft, err, call, fleet, R  # noqa: E402
 
 S1_BASE = None
+CONTAINER = None
 CHECKS = []
 
 
@@ -526,13 +527,86 @@ def dashboard_browser():
         br.close()
 
 
+@chk
+def restart_s2():
+    """Kill -9 + start: ecosystems, yanks, freezes and their replays survive (§9/§12 + stage 2)."""
+    if not CONTAINER:
+        print("    restart_s2: SKIPPED (no --container)")
+        return
+    import subprocess
+    import time
+    import httpx
+    reset(fleet(n=3, windows=[list(range(7))]))
+    for v in ("1.0", "2.0", "3.0"):
+        err(rel("heron", "libz", v), 201)
+    err(rel("crane", "libz", "1.0-1"), 201)
+    err(rel("crane", "libz", "1.0-2"), 201)
+    err(adv("A1", "heron", "libz", [R(None, "3.0")]), 201)
+    err(adv("A2", "crane", "libz", [R(None, "1.0-2")]), 201)
+    for d in ("d1", "d2", "d3"):
+        err(scan(d, 0, [("heron", "libz", "1.0"), ("crane", "libz", "1.0-1")]), 200)
+    yb = {"ecosystem": "heron", "package": "libz", "version": "2.0.0", "day": 1}
+    y = call("POST", "/yanks", FEED, yb, key="RY")
+    err(y, 200)
+    fb = {"deployment_id": "d1", "from": 1, "until": 3, "day": 1}
+    f = call("POST", "/freezes", OPS, fb, key="RF")
+    err(f, 201)
+    p = call("POST", "/plans", OPS, {"day": 1, "slots": 5}, key="RP")
+    snap = (exposures(), c1.summary(), call("GET", "/deployments/d2", OPS))
+    subprocess.run(["docker", "kill", "-s", "KILL", CONTAINER], check=True, capture_output=True)
+    subprocess.run(["docker", "start", CONTAINER], check=True, capture_output=True)
+    c1._local = None
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            if httpx.get(f"{c1.BASE}/health", timeout=2).status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        check(time.monotonic() < deadline, "no health 60s after restart")
+        time.sleep(0.25)
+    check((exposures(), c1.summary(), call("GET", "/deployments/d2", OPS)) == snap,
+          "state lost on kill")
+    check(call("POST", "/yanks", FEED, yb, key="RY") == y, "yank replay lost")
+    check(call("POST", "/freezes", OPS, fb, key="RF") == f, "freeze replay lost")
+    check(call("POST", "/plans", OPS, {"day": 1, "slots": 5}, key="RP") == p, "plan replay lost")
+    err(call("POST", "/yanks", FEED, {**yb, "version": "2.0"}), 409, "already_yanked")
+    ups = plan(2, 5)["upgrades"]
+    check(all(u["deployment_id"] != "d1" for u in ups), f"freeze lost on restart {ups}")
+    check(all(not (u["ecosystem"] == "heron" and u["version"] == "2.0") for u in ups),
+          f"yank lost on restart {ups}")
+
+
+@chk
+def policy_pass_over():
+    """Starting policy/rule 3: an exposure whose only closing release is yanked is passed over
+    and the walk continues; the upgrade names the release as released."""
+    reset(fleet(n=2, windows=[list(range(7))]))
+    err(rel("wren", "a", "1.0.0"), 201)
+    err(rel("wren", "a", "2.0.0+build.1"), 201)
+    err(rel("wren", "b", "1.0.0"), 201)
+    err(rel("wren", "b", "1.1.0"), 201)
+    err(adv("X1", "wren", "a", [R(None, "2.0.0")], sev=99), 201)
+    err(adv("X2", "wren", "b", [R(None, "1.1.0")], sev=10), 201)
+    err(scan("d1", 0, [("wren", "a", "1.0.0"), ("wren", "b", "1.0.0")]), 200)
+    d = err(call("POST", "/yanks", FEED, {"ecosystem": "wren", "package": "a",
+                                          "version": "2.0.0", "day": 0}), 200)
+    check(d["yank"]["version"] == "2.0.0+build.1", f"yank names release as released {d}")
+    ups = plan(0, 1)["upgrades"]
+    check([(u["package"], u["version"]) for u in ups] == [("b", "1.1.0")], f"pass over {ups}")
+    # build metadata ignored: 2.0.0+x is the same version, already released
+    err(rel("wren", "a", "2.0.0+other"), 409, "already_released")
+
+
 def main():
-    global S1_BASE
+    global S1_BASE, CONTAINER
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", required=True)
     ap.add_argument("--s1-base")
     ap.add_argument("--only")
+    ap.add_argument("--container")
     a = ap.parse_args()
+    CONTAINER = a.container
     c1.BASE = a.base.rstrip("/")
     S1_BASE = a.s1_base.rstrip("/") if a.s1_base else None
     only = set(a.only.split(",")) if a.only else None
