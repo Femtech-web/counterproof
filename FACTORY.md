@@ -11,8 +11,8 @@ endpoint, field, error or test, and they work for any service you can specify in
 | Seat | Handle | Harness | Model | Effort | Owns |
 |---|---|---|---|---|---|
 | Coordinator | `@bossfemzy10/coordinator` | Claude Code | `claude-opus-5-5` | high | requirements, decomposition, file ownership, interfaces, integration, timing, stage progression |
-| Builder | `@bossfemzy10/builder` | Codex | `gpt-6.3-astra` | high | the primary implementation scope |
-| Specialist | `@bossfemzy10/specialist` | Codex | `gpt-6.3-astra` | high | a second, disjoint scope: measured objectives, performance, UI, persistence |
+| Builder | `@bossfemzy10/builder` | Codex | `gpt-6.3-astra` | high in room 1, medium in room 2 | the primary implementation scope |
+| Specialist | `@bossfemzy10/specialist` | Codex | `gpt-6.3-astra` | high in room 1, medium in room 2 | a second, disjoint scope: measured objectives, performance, UI, persistence |
 | Verifier | `@bossfemzy10/verifier` | Claude Code | `claude-opus-5-5` | high | independent requirement ledger, independent checks, verdicts |
 
 Both implementers run on one model family and both reviewing seats on another, so the product
@@ -58,7 +58,7 @@ coverage, commands, results, evidence, risks, next action.
   the rest get independently authored checks (restart durability, concurrency, volume, state
   transfer, interpretation of ambiguous clauses).
 
-What it caught in the judged run, all visible in `room.json`:
+What it caught, all visible in the room files:
 
 - **A scale problem the sample checks never exercise.** The Builder's own probe found that
   importing a state with 180,000 open exposures took 23.8 s. It reworked the import path, and at
@@ -69,14 +69,15 @@ What it caught in the judged run, all visible in `room.json`:
 - **Bugs in the checker, not the product.** The Verifier's first run of its own suite showed
   31/33; it traced both failures to its checker, fixed them in `2fec0fd` and reran 33/33 before
   giving any verdict.
-- **An uncommitted dependency in stage 2.** The Verifier found that `stage-2/dashboard.html` was
-  never committed, so the stage-2 Dockerfile could not build at any commit. No stage-2 verdict was
-  issued.
+- **An uncommitted dependency in stage 2.** In room 1 the Verifier found that
+  `stage-2/dashboard.html` was never committed, so the stage-2 Dockerfile could not build at any
+  commit, and it issued no stage-2 verdict. In room 2 the Specialist committed the dashboard
+  (`1da8758`) and the Verifier verified the built image, not the working tree.
 - **Ambiguity resolved before coding.** The Verifier published how it would read five
   easy-to-misread clauses before any candidate existed; the Coordinator made those readings
   binding on every seat.
 
-No REJECT was issued in this run. Every candidate the Coordinator sent to the Verifier passed
+No REJECT was issued in either room. Every candidate the Coordinator sent to the Verifier passed
 at its exact SHA, and the defects above were caught and fixed by their owners before a candidate
 was cut. The mandates value that equally: a rejection only counts when it changes the work.
 
@@ -85,12 +86,21 @@ was cut. The mandates value that equally: a rejection only counts when it change
 | Stage | Outcome |
 |---|---|
 | 1 | **Complete and verified at `ba1b105`.** Official harness, isolated mode: stage 1 passes and is claimed, and the stage-2 overshoot probe fails as it should. Verifier's own checks: 33/33. Ledger: 51/51 rows verified at `ba1b105`. Quarter loss against the specification's starting policy on two test quarters (the Verifier's own run): 2,098,996 vs 3,285,463, 0.64×. |
-| 2 | **Not completed.** API, ecosystems, shared slots, freezes, yanks and the stage-1 import were committed; the Verifier's stage-2 ledger and checks were committed. The dashboard file was never committed, and the implementer seats then reached their provider usage limits, so no stage-2 candidate was verified. `stage-2/` is left exactly as the band committed it. |
+| 2 | **Complete and verified at `b5fd903`** (`stage-2/` is identical at the final commit). Official harness, isolated mode: stage 1 8/8 and stage 2 12/12, stage 2 claimed, and the stage-3 overshoot probe fails as it should. Verifier's own checks: 16/16 for stage 2 (including a kill -9 restart and importing a real stage-1 export) and 33/33 for stage 1 against the stage-2 image. Ledger: 26/26 rows verified. Quarter loss on two stage-2 test quarters: 2,717,931 vs 3,440,014, 0.79×. |
 | 3, 4 | Not started. |
 
 Stage 1 commits: 16 (Builder 5, Specialist 5, Verifier 5, Coordinator 1), from 15:48 to the
-VERIFIED commit at 16:13 WAT. Stage 2 commits: 8 (Builder 3, Specialist 2, Verifier 2,
-Coordinator 1).
+VERIFIED commit at 16:13 WAT, all in room 1. Stage 2 commits: 16. In room 1, 8 (Builder 3,
+Specialist 2, Verifier 2, Coordinator 1): the API, ecosystems, shared slots, freezes, yanks, the
+stage-1 import, and the Verifier's ledger and checks. In room 2, 8 (Specialist 2, Verifier 6): the
+dashboard, the planner benchmark, more independent checks and the verdicts. `stage-1/` has not
+changed since `ba1b105`.
+
+### Two rooms
+
+The band worked stage 1 and the first part of stage 2 in room 1 (`room-1.json`), which stopped
+when the seats reached their provider usage limits. Stage 2 was finished in room 2
+(`room-2.json`) from a second dispatch, with the same seats, mandates and repository.
 
 ## Costs and time
 
@@ -99,24 +109,33 @@ setup assistant's session excluded):
 
 | Model | Seats | Input | Cache write | Cache read | Output | Spend |
 |---|---|---|---|---|---|---|
-| `claude-opus-5-5` | Coordinator, Verifier | 366 | 850,680 | 19,654,340 | 138,077 | $10.95 at the harness price table |
-| `gpt-6.3-astra` | Builder, Specialist | 300,605 | 0 | 23,091,642 | 73,166 | not in the harness price table; about $14.57 at `gpt-6.2-astra` list prices |
+| `claude-opus-5-5` | Coordinator, Verifier | 630 | 1,154,983 | 30,385,793 | 203,353 | $15.92 at the harness price table |
+| `gpt-6.3-astra` | Builder, Specialist | 470,553 | 0 | 30,640,690 | 94,061 | not in the harness price table; about $19.78 at `gpt-6.2-astra` list prices |
 
-Both providers were used through subscriptions, not pay-per-token APIs, so the dollar figures
-are list-price equivalents.
+Both rooms, eight seat sessions. Both providers were used through subscriptions, not
+pay-per-token APIs, so the dollar figures are list-price equivalents. Room 2 used about a third
+of the total: 65,276 Claude and 20,895 Codex output tokens.
 
-**Delivery time** (first to last seat message in `room.json`): 15:48:48 → 16:24:13 WAT,
-35 minutes 25 seconds. The room holds 57 seat messages (Coordinator 22, Builder 14,
-Specialist 14, Verifier 6) and one human message, the dispatch. Every pair of seats addressed
-each other by handle in both directions.
+**Delivery time** (first to last seat message, added across the rooms): 51 minutes 41 seconds.
+
+| Room | First → last seat message (WAT) | Duration | Seat messages | Human messages |
+|---|---|---|---|---|
+| 1 | 15:48:48 → 16:24:13 | 35 min 25 s | 57 (Coordinator 22, Builder 14, Specialist 14, Verifier 6) | 1, the dispatch |
+| 2 | 21:36:30 → 21:52:46 | 16 min 16 s | 33 (Coordinator 15, Specialist 7, Verifier 6, Builder 4) | 1, the dispatch |
+
+In room 1 every pair of seats addressed each other by handle in both directions; in room 2,
+five of the six pairs did.
 
 **What it cost in limits.** At high effort, the two Opus seats used up a Claude 5-hour usage
-window (shared with the setup assistant's own session on the same account) in about 30 minutes
-of the run, and the two `gpt-6.3-astra` seats used up the Codex allowance in about 30 minutes. That, not a technical failure, is why the run stopped in stage 2.
-The next version of this factory would run the implementers at medium effort and give the
-Coordinator a per-stage token budget alongside the time budget.
+window (shared with the setup assistant's own session on the same account) in about 30 minutes,
+and the two `gpt-6.3-astra` seats used up the Codex allowance in about 30 minutes. That, not a
+technical failure, is why room 1 stopped in stage 2. For room 2 the implementers ran at medium
+effort and the stage finished in 16 minutes with limits to spare. The next version of this factory
+would give the Coordinator a per-stage token budget alongside the time budget.
 
 ## Human input during the judged run
+
+Room 1:
 
 - **15:40 WAT, the dispatch.** One message to the Coordinator naming the specs, paths, harness
   command and a deadline. It chose no design and carried nothing from a later stage.
@@ -129,8 +148,21 @@ Coordinator a per-stage token budget alongside the time budget.
 - **About 16:19 WAT, a second Claude account.** The Claude seats hit the 5-hour limit at
   16:15. We connected another Claude account to the same machine; the seats resumed on their
   own with their history intact. No room message was sent.
+- **16:20 WAT, the run stopped.** The Codex seats reached their usage limit mid-stage 2; the room
+  went idle at 16:26 without a final report. Nothing was sent to it afterwards.
 
-Nothing else was sent to the room, and no seat was asked or answered anything.
+Between the rooms, with no seat running: the implementers' effort was lowered to medium (their
+mandates were updated to say so) and Claude's co-author commit trailer was switched off.
+
+Room 2:
+
+- **21:35 WAT, a second dispatch, in a new room.** It told the Coordinator that the previous room
+  had verified stage 1 and stopped mid-stage 2 on provider limits, named `stage-2/` as the band's
+  work to finish, gave the stage-2 spec path, the paths, the harness command and a deadline, and
+  forbade opening stage 3 or 4. It chose no design and pointed at no defect. Stage 2 was already
+  covered by the first dispatch, so this is a second dispatch for that stage; we report it as such.
+
+Nothing else was sent to either room, and no seat was asked or answered anything.
 
 ## Setup (reproduce this factory)
 
@@ -156,6 +188,8 @@ done
 for h in coordinator builder specialist verifier; do band agent skills none --as <owner>/$h; done
 ```
 
+For the cheaper setting we used in room 2, run
+`band runtime settings --as <owner>/builder --effort medium` (and the same for the Specialist).
 Add `--spawn-arg=-c --spawn-arg=mcp_servers.<name>.enabled=false` for each personal MCP server in
 your Codex config. Do not put `AskUserQuestion` in `--claude-disallowed-tool`: Band needs it to
 start the runtime. Replace the handles in the mandates' roster table with yours, create one room
@@ -165,7 +199,7 @@ specifications, the result repository, the checks folder, the harness command an
 Guardrails outside the mandates:
 
 - `<workspace>/.claude/settings.json`, for the Claude Code seats: effort pinned to `high`,
-  auto-memory off, and deny rules that keep file tools out of credential and personal folders
+  auto-memory off, the co-author commit trailer off (from room 2), and deny rules that keep file tools out of credential and personal folders
   and block `sudo`, `git push`, `ssh`, `scp` and `security`.
 - A `pre-commit` hook in the result repository that rejects any commit touching `stage-*/` or
   `verification/` unless its author is one of the four seat identities, so a seat that forgets

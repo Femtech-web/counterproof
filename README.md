@@ -12,15 +12,19 @@ seat that did not write the code has reproduced it at the exact commit.
 
 ## Result
 
-**Stage 1 is complete and verified at `ba1b105`.** The official harness in isolated mode passes
-stage 1 and claims it, and the stage-2 overshoot probe fails as it should. The Verifier's own
-33 black-box checks pass, and all 51 rows of its requirement ledger are verified at that commit.
-On two test quarters the service's loss was 0.64× the specification's starting policy (the
-Verifier's own run; the judges' held quarters are not in the kit).
+**Stages 1 and 2 are complete and verified.**
 
-Stage 2 was mid-build when the seats reached their model-provider usage limits. `stage-2/` is
-left exactly as the band committed it and is not claimed. [`FACTORY.md`](FACTORY.md) has the full
-account, including every human action during the run.
+| Stage | Verified at | Official harness, isolated mode | Verifier's own checks | Ledger | Quarter loss vs starting policy* |
+|---|---|---|---|---|---|
+| 1 | `ba1b105` | stage 1 passes and is claimed | 33/33 | 51/51 | 0.64× |
+| 2 | `b5fd903` | stages 1 and 2 pass (8/8, 12/12), stage 2 claimed | 16/16, plus 33/33 for stage 1 | 26/26 | 0.79× |
+
+\*Two test quarters per stage, the Verifier's own run; the judges' held quarters are not in the kit.
+
+Each stage folder also fails the next stage's suite, as a folder must to claim its own stage. The
+band worked in two rooms: room 1 stopped mid-stage 2 when the seats reached their
+model-provider usage limits, and stage 2 was finished in room 2. [`FACTORY.md`](FACTORY.md) has
+the full account, including every human action.
 
 ## How to read this repository
 
@@ -28,23 +32,25 @@ account, including every human action during the run.
 |---|---|
 | [`FACTORY.md`](FACTORY.md) | The factory: seats, setup, design choices, what it caught, measured time and spend |
 | [`mandates/`](mandates/) | One generic mandate per seat, each naming its harness, model and effort |
-| [`room.json`](room.json) | The judged run's Band room, downloaded unchanged (full transcript) |
-| [`usage.json`](usage.json) | Tokens per model for the four judged seats, from `python -m harness usage` |
-| [`stage-1/`](stage-1/) | The verified service: source, `Dockerfile`, `RUN.md` |
+| [`room-1.json`](room-1.json) | Room 1 (stage 1 and the start of stage 2), downloaded unchanged (full transcript) |
+| [`room-2.json`](room-2.json) | Room 2 (the rest of stage 2), downloaded unchanged (full transcript) |
+| [`usage.json`](usage.json) | Tokens per model for the four judged seats in both rooms, from `python -m harness usage` |
+| [`stage-1/`](stage-1/) | The stage-1 service: source, `Dockerfile`, `RUN.md` |
+| [`stage-2/`](stage-2/) | The stage-2 service, including the operations dashboard |
 | [`verification/`](verification/) | The Verifier's requirement ledgers and independently written checks |
-| `stage-2/` | Partial work, not claimed |
 
-Every file under `stage-*/` and `verification/` was committed by a seat in the room under its own
+Every file under `stage-*/` and `verification/` was committed by a seat in the rooms under its own
 Git identity (`Coordinator`, `Builder`, `Specialist` or `Verifier (Counterproof)`). The human wrote
-this README, `FACTORY.md` and the mandates, and committed `room.json`, `usage.json` and the
+this README, `FACTORY.md` and the mandates, and committed the room files, `usage.json` and the
 presentation.
 
-## Run stage 1
+## Run the latest stage
 
 ```sh
-cd stage-1
-docker build -t exposure-s1 . && docker run --name exposure-s1 -e PORT=8080 -p 8080:8080 exposure-s1
+cd stage-2
+docker build -t exposure-s2 . && docker run --name exposure-s2 -e PORT=8080 -p 8080:8080 exposure-s2
 curl http://localhost:8080/health
 ```
 
-See [`stage-1/RUN.md`](stage-1/RUN.md) for storage and restart details.
+Then open `http://localhost:8080/dashboard` and enter the operations token. Each stage's
+`RUN.md` has the details; `stage-1/` runs the same way.
