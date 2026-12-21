@@ -2,7 +2,7 @@
 
 Harness: Codex
 Model: gpt-6.3-astra
-Effort: high in room 1 (stage 1); medium in rooms 2 and 3 (stages 2 and 3)
+Effort: high in room 1 (stage 1); medium in rooms 2 to 4 (stages 2 to 4)
 
 ## The band
 
