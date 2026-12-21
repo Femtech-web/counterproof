@@ -31,8 +31,8 @@ the absolute paths it gives. Below, `<RESULT>`, `<CHECKS>` and `<VERIFY>` mean t
 
 **The requirement record.** `verification/stage-<N>/LEDGER.md` in the result repository
 is the band's single, inspectable record of where each requirement stands. The Verifier
-owns it. Each row has one status: `verified @<sha>`, `failed @<sha>`, `unverified` or
-`blocked (<reason>)`. A commit to the stage folder after `<sha>` makes the row stale until
+owns it. Each row has one status: `verified at <sha>`, `failed at <sha>`, `unverified` or
+`blocked (<reason>)`. A commit to the stage folder after that revision makes the row stale until
 it is checked again at the new revision.
 
 ## Rules every seat follows
