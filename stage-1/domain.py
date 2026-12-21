@@ -9,7 +9,11 @@ Versions are passed around as their canonical strings ("1.2.0"); ranges are
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
+from collections import defaultdict
 from functools import lru_cache
+from itertools import accumulate
+from operator import xor
 
 
 _COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
@@ -71,6 +75,89 @@ def weight(criticality: int, severity: int, exploited_day: int | None,
     return criticality * severity * factor * (5 if d > fix_by_day else 1)
 
 
+def _spans(numbers, ranges):
+    """Disjoint half-open slices of the sorted release list for one advisory."""
+    pieces = []
+    for interval in ranges:
+        lo, hi = interval["introduced"], interval["fixed"]
+        start = 0 if lo is None else bisect_left(numbers, parse_version(lo))
+        stop = len(numbers) if hi is None else bisect_left(numbers, parse_version(hi))
+        if start < stop:
+            pieces.append((start, stop))
+    merged = []
+    for start, stop in sorted(pieces):
+        if merged and start <= merged[-1][1]:
+            start = merged[-1][0]
+            stop = max(stop, merged.pop()[1])
+        merged.append((start, stop))
+    return merged
+
+
+class _Targets:
+    """Index a package once per plan, sharing the work across deployments."""
+
+    def __init__(self, day, versions, advisories):
+        self.versions = sorted(versions, key=parse_version)
+        self.position = {v: i for i, v in enumerate(self.versions)}
+        numbers = [parse_version(v) for v in self.versions]
+        self.spans = {}
+        self.cost = {}
+        # Each advisory has one bit. Flipping it at both ends of every merged
+        # slice preserves membership even for zero severity and disjoint ranges.
+        flips = [0] * (len(versions) + 1)
+        delta = [0] * len(flips)
+        for bit, (aid, a) in enumerate(advisories):
+            spans = self.spans[aid] = _spans(numbers, a["ranges"])
+            severity = a["severity"]
+            if a["exploited_day"] is not None and a["exploited_day"] <= day:
+                cost = 10_000 * severity
+            else:
+                # A modest premium for possible exploitation before the next
+                # window. Keep all ranking arithmetic in integers.
+                cost = (1000 + a["likelihood"]) * severity
+            self.cost[aid] = cost
+            for start, stop in spans:
+                flips[start] ^= 1 << bit
+                flips[stop] ^= 1 << bit
+                delta[start] += cost
+                delta[stop] -= cost
+        self.affected = list(accumulate(flips[:-1], xor))
+        self.base = list(accumulate(delta[:-1]))
+
+    def best(self, current, due, day, gap):
+        """Return the net risk saved through the next window and the target."""
+        mask = self.affected[current]
+        before = self.base[current] * gap
+        extra = None
+        for aid, deadline in due:
+            late = min(gap, day + gap - 1 - deadline)
+            if late <= 0:
+                continue
+            premium = 4 * late * self.cost[aid]
+            before += premium
+            # An exposure still open after an upgrade retains its original
+            # deadline. New ones cannot go overdue within a seven-day gap.
+            if self.affected[-1]:
+                if extra is None:
+                    extra = [0] * (len(self.versions) + 1)
+                for start, stop in self.spans[aid]:
+                    extra[start] += premium
+                    extra[stop] -= premium
+        if not self.affected[-1]:
+            return before, self.versions[-1]
+
+        best, penalty = None, 0
+        for i, affected in enumerate(self.affected):
+            if extra is not None:
+                penalty += extra[i]
+            if i <= current or not (mask & ~affected):
+                continue
+            saved = before - self.base[i] * gap - penalty
+            if best is None or saved >= best[0]:
+                best = saved, self.versions[i]
+        return best
+
+
 def make_plan(day: int, slots: int, deployments: dict, releases: dict,
               advisories: dict, exposures: list[dict]) -> list[dict]:
     """Return the plan's upgrades: [{"deployment_id", "package", "version"}, ...].
@@ -88,4 +175,47 @@ def make_plan(day: int, slots: int, deployments: dict, releases: dict,
     Must satisfy §1 rules 3 and 4. Upgrade order in the list: as the planner chooses
     (app.py returns it unchanged).
     """
-    raise NotImplementedError
+    if not slots:
+        return []
+    by_package = defaultdict(list)
+    for aid, advisory in advisories.items():
+        by_package[advisory["package"]].append((aid, advisory))
+    due = defaultdict(list)
+    for e in exposures:
+        due[e["deployment_id"], e["package"]].append((e["advisory_id"], e["fix_by"]))
+
+    indexes, fixes, preventive = {}, [], []
+    weekday = day % 7
+    for did, deployment in deployments.items():
+        windows = deployment["windows"]
+        if weekday not in windows:
+            continue
+        gap = min((w - weekday) % 7 or 7 for w in windows)
+        criticality = deployment["criticality"]
+        for package, running in deployment["packages"].items():
+            versions = releases.get(package, ())
+            if len(versions) < 2:
+                continue
+            if package not in indexes:
+                indexes[package] = _Targets(day, versions, by_package[package])
+            targets = indexes[package]
+            current = targets.position[running]
+            behind = len(versions) - 1 - current
+            if not behind:
+                continue
+            if targets.affected[current]:
+                best = targets.best(current, due.get((did, package), ()), day, gap)
+                if best is not None:
+                    saved, version = best
+                    fixes.append((-criticality * saved, did, package, version))
+            elif not targets.affected[-1]:
+                # Only use spare slots for preventive updates. Prefer stale
+                # installations on critical systems with infrequent windows.
+                priority = criticality * gap * behind * (1 + len(by_package[package]))
+                preventive.append((-priority, did, package, targets.versions[-1]))
+
+    chosen = sorted(fixes)[:slots]
+    if len(chosen) < slots:
+        chosen.extend(sorted(preventive)[:slots - len(chosen)])
+    return [{"deployment_id": did, "package": package, "version": version}
+            for _, did, package, version in chosen]
