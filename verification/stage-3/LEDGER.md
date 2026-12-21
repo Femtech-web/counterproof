@@ -77,14 +77,14 @@ Remaining non-blocking risks: baseline here is my implementation of the stage-3 
 
 ## Verification of S3-I2 at afb8e6199c79b7e84ba52ac1f653a8c9b39e8ee7 (22:05–22:30 UTC), delta over 45328fa
 
-Diff 45328fa..afb8e61 is only stage-3/fleet.py (+70/−18). It adds per-day summary deltas: each exposure adds or removes a step-function weight from a day onward, with the overdue step booked at fix_by+1, and exploit or criticality changes re-accounted as a remove then add on that day. It also adds snapshots of opened exposures grouped by ecosystem. I read it and found it consistent with §11 and Reading the past. Fresh worktree , image  built from its stage-3/.
+Diff 45328fa..afb8e61 is only stage-3/fleet.py (+70/−18). It adds per-day summary deltas: each exposure adds or removes a step-function weight from a day onward, with the overdue step booked at fix_by+1, and exploit or criticality changes re-accounted as a remove then add on that day. It also adds snapshots of opened exposures grouped by ecosystem. I read it and found it consistent with §11 and Reading the past. Fresh worktree `verify/afb8e61`, image `s3v-afb8e61` built from its stage-3/.
 
 | Run | Command | Result | Evidence |
 |---|---|---|---|
-| Official, isolated |  (band lock) | exit 0; 8/8, 12/12, 6/6; claimed_stage 3; mode isolated; revision afb8e61 | checks/s3-verifier-02/report.json |
-| Own stage-3 |  | 17/17 | checks/s3-verifier-own-afb8e61.log |
-| Regressions |  /  | 16/16, 33/33 | checks/s3-verifier-reg{2n,1n}-afb8e61.log |
-| Concurrency/latency |  () | 26,858 open exposures at day 179; 50-in-flight max: summary as_of 86 ms, exposures as_of limit 500 151 ms, as_of+deployment_id 52 ms, deployment as_of 331 ms, live summary 323 ms; 0 over 1 s, all 200; export 0.67 s; import 9.50 s (204, state equal); kill -9 to healthy 6.3 s, state equal | checks/s3-verifier-conc-afb8e61.log |
-| Same load on 45328fa |  (same limits) | max 451 ms, summary as_of p50 182 ms (vs 43 ms on afb8e61); import 7.95 s. At this lighter load I did not reproduce the Builder's 45328fa timeout (perf04: 180,000 exposures, 36/50 summary reads over 1 s) | checks/s3-verifier-conc-45328fa.log |
+| Official, isolated | `harness run --track exposure --repo verify/afb8e61 --stage 3 --mode isolated --out checks/s3-verifier-02` (band lock) | exit 0; 8/8, 12/12, 6/6; claimed_stage 3; mode isolated; revision afb8e61 | checks/s3-verifier-02/report.json |
+| Own stage-3 | `check_s3.py --base :18098 --s2-base :18092 --container s3v-afb8e61` | 17/17 | checks/s3-verifier-own-afb8e61.log |
+| Regressions | `reg_s3.py s2 --base :18098 --s1-base :18083 --container s3v-afb8e61` / `reg_s3.py s1 --base :18098 --strip-plain --container s3v-afb8e61` | 16/16, 33/33 | checks/s3-verifier-reg{2n,1n}-afb8e61.log |
+| Concurrency/latency | `conc_s3.py --base :18097 --container s3v-afb8e61-lim` (`--cpus=2 --memory=3g --memory-swap=3g`) | 26,858 open exposures at day 179; 50-in-flight max: summary as_of 86 ms, exposures as_of limit 500 151 ms, as_of+deployment_id 52 ms, deployment as_of 331 ms, live summary 323 ms; 0 over 1 s, all 200; export 0.67 s; import 9.50 s (204, state equal); kill -9 to healthy 6.3 s, state equal | checks/s3-verifier-conc-afb8e61.log |
+| Same load on 45328fa | `conc_s3.py --base :18096` on `s3v-45328fa-lim` (same limits) | max 451 ms, summary as_of p50 182 ms (vs 43 ms on afb8e61); import 7.95 s. At this lighter load I did not reproduce the Builder's 45328fa timeout (perf04: 180,000 exposures, 36/50 summary reads over 1 s) | checks/s3-verifier-conc-45328fa.log |
 
 World/simulator rows (U14–U18, U24) carry over from 45328fa through the delta review plus check_s3's as_of and history checks. I did not rerun play_world3 on afb8e61.
