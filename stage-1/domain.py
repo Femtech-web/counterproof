@@ -123,28 +123,30 @@ class _Targets:
                 delta[stop] -= cost
         self.affected = list(accumulate(flips[:-1], xor))
         self.base = list(accumulate(delta[:-1]))
+        self.last_clear = max((i for i, mask in enumerate(self.affected) if not mask),
+                              default=-1)
 
-    def best(self, current, due, day, gap):
-        """Return the net risk saved through the next window and the target."""
+    def best(self, current, due, day, horizon):
+        """Estimate net risk saved over the scheduling horizon by the best target."""
         mask = self.affected[current]
-        before = self.base[current] * gap
+        before = self.base[current] * horizon
         extra = None
         for aid, deadline in due:
-            late = min(gap, day + gap - 1 - deadline)
+            late = min(horizon, day + horizon - 1 - deadline)
             if late <= 0:
                 continue
             premium = 4 * late * self.cost[aid]
             before += premium
             # An exposure still open after an upgrade retains its original
             # deadline. New ones cannot go overdue within a seven-day gap.
-            if self.affected[-1]:
+            if self.last_clear <= current:
                 if extra is None:
                     extra = [0] * (len(self.versions) + 1)
                 for start, stop in self.spans[aid]:
                     extra[start] += premium
                     extra[stop] -= premium
-        if not self.affected[-1]:
-            return before, self.versions[-1]
+        if self.last_clear > current:
+            return before, self.versions[self.last_clear]
 
         best, penalty = None, 0
         for i, affected in enumerate(self.affected):
@@ -152,7 +154,7 @@ class _Targets:
                 penalty += extra[i]
             if i <= current or not (mask & ~affected):
                 continue
-            saved = before - self.base[i] * gap - penalty
+            saved = before - self.base[i] * horizon - penalty
             if best is None or saved >= best[0]:
                 best = saved, self.versions[i]
         return best
@@ -191,6 +193,9 @@ def make_plan(day: int, slots: int, deployments: dict, releases: dict,
         if weekday not in windows:
             continue
         gap = min((w - weekday) % 7 or 7 for w in windows)
+        # Even if a window opens tomorrow, other deployments may take its
+        # slots. Allow three days of contention, capped at one weekly cycle.
+        horizon = min(7, gap + 3)
         criticality = deployment["criticality"]
         for package, running in deployment["packages"].items():
             versions = releases.get(package, ())
@@ -204,14 +209,14 @@ def make_plan(day: int, slots: int, deployments: dict, releases: dict,
             if not behind:
                 continue
             if targets.affected[current]:
-                best = targets.best(current, due.get((did, package), ()), day, gap)
+                best = targets.best(current, due.get((did, package), ()), day, horizon)
                 if best is not None:
                     saved, version = best
                     fixes.append((-criticality * saved, did, package, version))
             elif not targets.affected[-1]:
                 # Only use spare slots for preventive updates. Prefer stale
                 # installations on critical systems with infrequent windows.
-                priority = criticality * gap * behind * (1 + len(by_package[package]))
+                priority = criticality * horizon * behind * (1 + len(by_package[package]))
                 preventive.append((-priority, did, package, targets.versions[-1]))
 
     chosen = sorted(fixes)[:slots]
