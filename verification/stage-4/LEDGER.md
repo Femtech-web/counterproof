@@ -101,3 +101,11 @@ Interpretations (Verifier), written before any candidate exists:
 | S4-REG3 | stage-3 | every stage-3 requirement still holds | check_s3.py via reg_s4 s3 (needs --s2-base) | REG3 | unverified |
 | S4-REG2 | stage-2 | every stage-2 requirement still holds (dashboard incl.) | check_s2.py via reg_s4 s2 | REG2 | unverified |
 | S4-REG1 | stage-1 | every stage-1 requirement still holds (except replaced scan stale rule, K12) | check_s1.py via reg_s4 s1 --strip-plain, `stale` excluded | REG1 | unverified |
+
+Pre-candidate tooling run (23:58–00:05 UTC) at S4-C0 7e7d5fdb158fd12e6f7fda0069270857ee9dc00e (unchanged stage-3 copy), image
+`s4v-7e7d5fd` built from its `stage-4/` per RUN.md, on :18101. These runs count for no row.
+- `check_s4.py --base :18101 --s3-base :18098 (stage-3 afb8e61 image)`: 2 passed (failed_upgrade, restart_s4), 20 failed, as
+  expected (no amendments/withdrawals/acceptances/`since`/`known`; scans 2+ days back refused). The stage-3 export ->
+  import path ran through to the new-field assertions.
+- `reg_s4.py s3 --s2-base :18099 (stage-2 b5fd903)` 17/17; `reg_s4.py s2 --s1-base :18083` 16/16; `reg_s4.py s1
+  --strip-plain` 32/32 (`stale` excluded, K12).
