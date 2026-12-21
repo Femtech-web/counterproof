@@ -21,7 +21,8 @@ WRITERS = {
     "scans": "scanner", "changes": "ops", "plans": "ops", "tokens": "ops",
     "yanks": "feed", "freezes": "ops"
 }
-FORMAT = "exposure-journal-1"
+LEGACY_FORMAT = "exposure-journal-1"
+FORMAT = "exposure-journal-2"
 
 
 def can_write(action, caller):
@@ -47,15 +48,24 @@ def check_target(fleet, action, target):
         fleet.check_advisory(target)
 
 
-def execute(fleet, action, target, body):
+def legacy_view(record):
+    """Preserve the wire representation of replies made before migration."""
+    if isinstance(record, list):
+        return [legacy_view(item) for item in record]
+    if isinstance(record, dict):
+        return {key: legacy_view(value) for key, value in record.items() if key != "ecosystem"}
+    return record
+
+
+def execute(fleet, action, target, body, *, legacy=False):
     try:
         status, result = fleet.apply(action, target, body)
     except v.Error as exc:
         status, result = exc.response()
-    return status, v.encode(result)
+    return status, v.encode(legacy_view(result) if legacy else result)
 
 
-def restore_plan(fleet, body, result):
+def restore_plan(fleet, body, result, *, legacy):
     """Validate a historical decision by the plan rules, independently of policy."""
     day, slots = body["day"], body["slots"]
     v.require(day >= fleet.day and day not in fleet.planned)
@@ -65,32 +75,41 @@ def restore_plan(fleet, body, result):
     v.require(type(plan["day"]) is int and type(plan["slots"]) is int)
     v.require(plan["day"] == day and plan["slots"] == slots)
     upgrades = plan["upgrades"]
-    v.require(isinstance(upgrades, list) and len(upgrades) <= slots)
-    chosen = set()
+    v.require(isinstance(upgrades, list))
+    chosen, used = set(), set()
+    fields = ("deployment_id", "package", "version")
+    if not legacy:
+        fields += ("ecosystem",)
     for entry in upgrades:
-        v.fields(entry, ("deployment_id", "package", "version"))
-        did, pkg, version = entry["deployment_id"], entry["package"], entry["version"]
+        v.fields(entry, fields)
+        did, pkg, version = entry["deployment_id"], v.package_id(entry), entry["version"]
         dep = fleet.deployments.get(did)
         v.require(dep and day % 7 in dep["windows"] and pkg in dep["packages"])
-        v.require(version in fleet.releases[pkg] and (did, pkg) not in chosen)
-        v.require(domain.parse_version(version) > domain.parse_version(dep["packages"][pkg]))
+        v.require(not fleet.frozen(did, day) and (did, pkg) not in chosen)
+        key = domain.version_key(pkg[0], version)
+        v.require(key is not None and fleet.releases[pkg].get(key) == version)
+        v.require((pkg, key) not in fleet.yanked)
+        v.require(key > domain.version_key(pkg[0], dep["packages"][pkg]))
         chosen.add((did, pkg))
-    if len(chosen) < slots:
+        used.add((pkg, key, did if pkg[0] == "plain" else None))
+    v.require(len(used) <= slots)
+    if len(used) < slots:
         # A spare slot is legal only if no other eligible upgrade could fix
         # an open advisory. Deployments often share a package and version.
         checked = set()
         for did, entries in fleet.open.items():
-            if day % 7 not in fleet.deployments[did]["windows"]:
+            if day % 7 not in fleet.deployments[did]["windows"] or fleet.frozen(did, day):
                 continue
             for aid, entry in entries.items():
-                pkg, current = entry["package"], entry["version"]
+                pkg, current = v.package_id(entry), entry["version"]
                 if (did, pkg) in chosen or (aid, current) in checked:
                     continue
                 checked.add((aid, current))
                 ranges = fleet.advisories[aid]["ranges"]
-                for version in fleet.releases[pkg]:
-                    if domain.parse_version(version) > domain.parse_version(current):
-                        v.require(domain.in_ranges(version, ranges))
+                running = domain.version_key(pkg[0], current)
+                for key, version in fleet.releases[pkg].items():
+                    if key > running and (pkg, key) not in fleet.yanked:
+                        v.require(domain.in_ranges(pkg[0], version, ranges))
     fleet.planned.add(day)
     fleet.day = day
     fleet.cached_summary = None
@@ -105,7 +124,10 @@ class Store:
         self.db.execute("""CREATE TABLE IF NOT EXISTS events (
             seq INTEGER PRIMARY KEY, caller TEXT, request_key TEXT,
             request BLOB NOT NULL, status INTEGER NOT NULL, response BLOB NOT NULL,
-            UNIQUE(caller, request_key))""")
+            legacy INTEGER NOT NULL, UNIQUE(caller, request_key))""")
+        # A disk retained from the original service has only Stage 1 replies.
+        if "legacy" not in {row[1] for row in self.db.execute("PRAGMA table_info(events)")}:
+            self.db.execute("ALTER TABLE events ADD COLUMN legacy INTEGER NOT NULL DEFAULT 1")
         self.recover()
 
     def recover(self):
@@ -123,7 +145,7 @@ class Store:
             else:
                 self.fleet.apply(action, caller if action == "freezes" else target, body)
 
-    def replace(self, initial, events=()):
+    def replace(self, initial, events=(), *, legacy_document=False):
         """Build and validate in isolation. Roll back even a late import error."""
         if initial is not None:
             v.reset(initial)
@@ -132,24 +154,36 @@ class Store:
             self.db.execute("DELETE FROM events")
             if initial is not None:
                 self.insert(None, None, v.encode(initial), 204, b"")
-            for key, path, body, status, result in events:
+            modern_seen = False
+            for row in events:
+                v.require(isinstance(row, list) and len(row) in (5, 6))
+                legacy = len(row) == 5
+                # Legacy requests form a prefix, followed by Stage 2 writes
+                # whose caller is explicit because teams can also freeze.
+                v.require(not (legacy and modern_seen) and not (legacy_document and not legacy))
+                modern_seen |= not legacy
+                key, path, body, status, result = row[-5:]
                 v.require(initial is not None and isinstance(path, str) and path.startswith("/"))
                 v.require(isinstance(key, str) and 1 <= len(key) <= 200)
                 action, target = write_route(path)
+                caller = WRITERS[action] if legacy else row[0]
+                v.require(caller in candidate.tokens and can_write(action, caller))
                 check_target(candidate, action, target)
-                v.mutation(action, body)
+                if action == "freezes":
+                    target = caller
+                v.mutation(action, body, legacy=legacy)
                 v.require(type(status) is int)
                 response = v.encode(result)
                 if action == "plans" and status == 201:
-                    restore_plan(candidate, body, result)
+                    restore_plan(candidate, body, result, legacy=legacy)
                 else:
-                    v.require((status, response) == execute(candidate, action, target, body))
-                self.insert(WRITERS[action], key, v.encode([path, body]), status, response)
+                    v.require((status, response) == execute(candidate, action, target, body, legacy=legacy))
+                self.insert(caller, key, v.encode([path, body]), status, response, legacy)
         self.fleet = candidate
 
-    def insert(self, caller, key, request, status, response):
-        self.db.execute("""INSERT INTO events (caller, request_key, request, status, response)
-                           VALUES (?,?,?,?,?)""", (caller, key, request, status, response))
+    def insert(self, caller, key, request, status, response, legacy=False):
+        self.db.execute("""INSERT INTO events (caller, request_key, request, status, response, legacy)
+                           VALUES (?,?,?,?,?,?)""", (caller, key, request, status, response, legacy))
 
     def post(self, path, action, target, key, body, caller):
         v.mutation(action, body)
@@ -175,13 +209,14 @@ class Store:
 
     def export(self):
         # The embedded rows are JSON, never executable/database input.
-        lines = [b"null"]
-        for key, request, status, response in self.db.execute(
-                "SELECT request_key, request, status, response FROM events ORDER BY seq"):
+        lines = [b"[2,null]"]
+        for caller, key, request, status, response, legacy in self.db.execute(
+                "SELECT caller, request_key, request, status, response, legacy FROM events ORDER BY seq"):
             if key is None:
-                lines[0] = request
+                lines[0] = b"[2," + request + b"]"
             else:
-                lines.append(b"[" + v.encode(key) + b"," + request[1:-1] + b"," +
+                prefix = b"" if legacy else v.encode(caller) + b","
+                lines.append(b"[" + prefix + v.encode(key) + b"," + request[1:-1] + b"," +
                              str(status).encode() + b"," + response + b"]")
         packed = zlib.compress(b"\n".join(lines), 1)
         return {"format": FORMAT, "data": base64.b64encode(packed).decode("ascii"),
@@ -189,7 +224,7 @@ class Store:
 
     def restore(self, document):
         v.fields(document, ("format", "data", "sha256"))
-        v.require(document["format"] == FORMAT and isinstance(document["data"], str))
+        v.require(document["format"] in (LEGACY_FORMAT, FORMAT) and isinstance(document["data"], str))
         try:
             packed = base64.b64decode(document["data"], validate=True)
             v.require(hashlib.sha256(packed).hexdigest() == document["sha256"])
@@ -199,7 +234,12 @@ class Store:
             v.require(stream.eof and not stream.unused_data)
             lines = iter(raw.split(b"\n"))
             initial = v.decode(next(lines))
-            self.replace(initial, (v.decode(row) for row in lines))
+            legacy = document["format"] == LEGACY_FORMAT
+            if not legacy:
+                v.require(isinstance(initial, list) and len(initial) == 2)
+                version, initial = initial
+                v.require(type(version) is int and version == 2)
+            self.replace(initial, (v.decode(row) for row in lines), legacy_document=legacy)
         except (v.Error, ValueError, TypeError, KeyError, RecursionError, binascii.Error,
                 sqlite3.IntegrityError, zlib.error):
             raise v.Error(422, "validation_failed") from None
