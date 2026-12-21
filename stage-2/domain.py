@@ -71,7 +71,11 @@ def parse_version(s, ecosystem="plain") -> tuple | None:
     return _numbers(s, ecosystem)
 
 
-def in_ranges(version: str, ranges: list[dict], ecosystem="plain") -> bool:
+def version_key(ecosystem, text):
+    return parse_version(text, ecosystem)
+
+
+def in_ranges(ecosystem, version: str, ranges: list[dict]) -> bool:
     """True when `version` is inside at least one range (§3 Ranges)."""
     at = parse_version(version, ecosystem)
     if at is None:
@@ -84,7 +88,7 @@ def in_ranges(version: str, ranges: list[dict], ecosystem="plain") -> bool:
     return False
 
 
-def valid_range(rng: dict, ecosystem="plain") -> bool:
+def valid_range(ecosystem, rng: dict) -> bool:
     """True when both bounds (if non-null) are valid versions and, when both are set,
     introduced < fixed. (Shape/unknown-key checks are the Builder's job.)"""
     if not isinstance(rng, dict) or rng.keys() != {"introduced", "fixed"}:
@@ -112,13 +116,13 @@ def weight(criticality: int, severity: int, exploited_day: int | None,
     return criticality * severity * factor * (5 if d > fix_by_day else 1)
 
 
-def _spans(numbers, ranges):
+def _spans(numbers, ranges, ecosystem):
     """Disjoint half-open slices of the sorted release list for one advisory."""
     pieces = []
     for interval in ranges:
         lo, hi = interval["introduced"], interval["fixed"]
-        start = 0 if lo is None else bisect_left(numbers, parse_version(lo))
-        stop = len(numbers) if hi is None else bisect_left(numbers, parse_version(hi))
+        start = 0 if lo is None else bisect_left(numbers, parse_version(lo, ecosystem))
+        stop = len(numbers) if hi is None else bisect_left(numbers, parse_version(hi, ecosystem))
         if start < stop:
             pieces.append((start, stop))
     merged = []
@@ -133,19 +137,23 @@ def _spans(numbers, ranges):
 class _Targets:
     """Index a package once per plan, sharing the work across deployments."""
 
-    def __init__(self, day, versions, advisories):
-        self.versions = sorted(versions, key=parse_version)
+    def __init__(self, day, versions, advisories, ecosystem, scans):
+        # Scans may have an alternative spelling or refer to a yanked release.
+        # Index both sets but take every upgrade's text from a live release.
+        live = {parse_version(v, ecosystem): v for v in versions}
+        numbers = sorted(live.keys() | scans)
+        self.versions = [live.get(key) for key in numbers]
         self.choices = {}
-        self.position = {v: i for i, v in enumerate(self.versions)}
-        numbers = [parse_version(v) for v in self.versions]
+        self.position = {v: i for i, v in enumerate(numbers)}
+        self.latest = self.position[max(live)]
         self.spans = {}
         self.cost = {}
         # Each advisory has one bit. Flipping it at both ends of every merged
         # slice preserves membership even for zero severity and disjoint ranges.
-        flips = [0] * (len(versions) + 1)
+        flips = [0] * (len(numbers) + 1)
         delta = [0] * len(flips)
         for bit, (aid, a) in enumerate(advisories):
-            spans = self.spans[aid] = _spans(numbers, a["ranges"])
+            spans = self.spans[aid] = _spans(numbers, a["ranges"], ecosystem)
             severity = a["severity"]
             if a["exploited_day"] is not None and a["exploited_day"] <= day:
                 cost = 10_000 * severity
@@ -161,7 +169,8 @@ class _Targets:
                 delta[stop] -= cost
         self.affected = list(accumulate(flips[:-1], xor))
         self.base = list(accumulate(delta[:-1]))
-        self.last_clear = max((i for i, mask in enumerate(self.affected) if not mask),
+        self.last_clear = max((i for i, mask in enumerate(self.affected)
+                               if not mask and self.versions[i] is not None),
                               default=-1)
 
     def best(self, current, due, day, horizon):
@@ -198,7 +207,7 @@ class _Targets:
         for i, affected in enumerate(self.affected):
             if extra is not None:
                 penalty += extra[i]
-            if i <= current or not (mask & ~affected):
+            if i <= current or self.versions[i] is None or not (mask & ~affected):
                 continue
             saved = before - self.base[i] * horizon - penalty
             if best is None or saved >= best[0]:
@@ -208,65 +217,73 @@ class _Targets:
 
 def make_plan(day: int, slots: int, deployments: dict, releases: dict,
               advisories: dict, exposures: list[dict]) -> list[dict]:
-    """Return the plan's upgrades: [{"deployment_id", "package", "version"}, ...].
+    """Choose one target per deployment/package, then rank groups by benefit.
 
-    Inputs (read-only snapshots built by app.py as of `day`):
-      deployments: {deployment_id: {"criticality": int, "windows": [int],
-                                    "packages": {package: version}}}
-      releases:    {package: [version, ...]}            (every released version)
-      advisories:  {advisory_id: {"package": str, "ranges": [range], "severity": int,
-                                  "likelihood": int, "exploited_day": int|None,
-                                  "published_day": int}}
-      exposures:   currently open exposures:
-                   [{"deployment_id", "advisory_id", "package", "version",
-                     "opened_day", "fix_by"}]
-    Must satisfy §1 rules 3 and 4. Upgrade order in the list: as the planner chooses
-    (app.py returns it unchanged).
+    Deployment packages and available releases use (ecosystem, name) keys.
+    The caller removes yanked targets and flags frozen deployments.
     """
     if not slots:
         return []
     by_package = defaultdict(list)
     for aid, advisory in advisories.items():
-        by_package[advisory["package"]].append((aid, advisory))
+        key = advisory["ecosystem"], advisory["package"]
+        by_package[key].append((aid, advisory))
     due = defaultdict(list)
     for e in exposures:
-        due[e["deployment_id"], e["package"]].append((e["advisory_id"], e["fix_by"]))
+        key = e["ecosystem"], e["package"]
+        due[e["deployment_id"], key].append((e["advisory_id"], e["fix_by"]))
 
-    indexes, fixes, preventive = {}, [], []
     weekday = day % 7
+    installed = defaultdict(list)
     for did, deployment in deployments.items():
         windows = deployment["windows"]
-        if weekday not in windows:
+        if deployment.get("frozen") or weekday not in windows:
             continue
         gap = min((w - weekday) % 7 or 7 for w in windows)
-        # Even if a window opens tomorrow, other deployments may take its
-        # slots. Allow three days of contention, capped at one weekly cycle.
+        # Other deployments may take the next window's slots.
         horizon = min(7, gap + 3)
-        criticality = deployment["criticality"]
-        for package, running in deployment["packages"].items():
-            versions = releases.get(package, ())
-            if len(versions) < 2:
-                continue
-            if package not in indexes:
-                indexes[package] = _Targets(day, versions, by_package[package])
-            targets = indexes[package]
-            current = targets.position[running]
-            behind = len(versions) - 1 - current
-            if not behind:
-                continue
-            if targets.affected[current]:
-                best = targets.best(current, due.get((did, package), ()), day, horizon)
-                if best is not None:
-                    saved, version = best
-                    fixes.append((-criticality * saved, did, package, version))
-            elif not targets.affected[-1]:
-                # Only use spare slots for preventive updates. Prefer stale
-                # installations on critical systems with infrequent windows.
-                priority = criticality * horizon * behind * (1 + len(by_package[package]))
-                preventive.append((-priority, did, package, targets.versions[-1]))
+        for key, running in deployment["packages"].items():
+            installed[key].append((did, parse_version(running, key[0]), horizon))
 
-    chosen = sorted(fixes)[:slots]
-    if len(chosen) < slots:
-        chosen.extend(sorted(preventive)[:slots - len(chosen)])
-    return [{"deployment_id": did, "package": package, "version": version}
-            for _, did, package, version in chosen]
+    groups = defaultdict(list)
+    benefit = defaultdict(int)
+    preventive = defaultdict(int)
+    for key, scans in installed.items():
+        versions = releases.get(key)
+        if not versions:
+            continue
+        ecosystem, package = key
+        targets = _Targets(day, versions, by_package[key], ecosystem,
+                           {running for _, running, _ in scans})
+        for did, running, horizon in scans:
+            current = targets.position[running]
+            behind = targets.latest - current
+            if behind <= 0:
+                continue
+            criticality = deployments[did]["criticality"]
+            if targets.affected[current]:
+                best = targets.best(current, due.get((did, key), ()), day, horizon)
+                if best is None:
+                    continue
+                saved, version = best
+                priority = criticality * saved
+                scores = benefit
+            elif not targets.affected[targets.latest]:
+                # A safe preventive update can ride in a shared slot for free.
+                version = targets.versions[targets.latest]
+                priority = criticality * horizon * behind * (1 + len(by_package[key]))
+                scores = preventive
+            else:
+                continue
+            # The release index picks one canonical spelling per version.
+            slot = (ecosystem, package, version, did if ecosystem == "plain" else "")
+            groups[slot].append(did)
+            scores[slot] += priority
+
+    # Retain zero-weight and net-negative fixes as required by the fill rule.
+    ranked = sorted(benefit, key=lambda slot: (-benefit[slot], slot))[:slots]
+    if len(ranked) < slots:
+        spare = sorted(preventive.keys() - benefit.keys(), key=lambda s: (-preventive[s], s))
+        ranked.extend(spare[:slots - len(ranked)])
+    return [{"deployment_id": did, "ecosystem": slot[0], "package": slot[1], "version": slot[2]}
+            for slot in ranked for did in sorted(groups[slot])]
