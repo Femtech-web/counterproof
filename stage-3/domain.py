@@ -215,15 +215,13 @@ class _Targets:
         return best
 
 
-def make_plan(day: int, slots: int, deployments: dict, releases: dict,
-              advisories: dict, exposures: list[dict]) -> list[dict]:
+def _ranked_groups(day: int, deployments: dict, releases: dict,
+              advisories: dict, exposures: list[dict]):
     """Choose one target per deployment/package, then rank groups by benefit.
 
     Deployment packages and available releases use (ecosystem, name) keys.
     The caller removes yanked targets and flags frozen deployments.
     """
-    if not slots:
-        return []
     by_package = defaultdict(list)
     for aid, advisory in advisories.items():
         key = advisory["ecosystem"], advisory["package"]
@@ -281,9 +279,267 @@ def make_plan(day: int, slots: int, deployments: dict, releases: dict,
             scores[slot] += priority
 
     # Retain zero-weight and net-negative fixes as required by the fill rule.
-    ranked = sorted(benefit, key=lambda slot: (-benefit[slot], slot))[:slots]
-    if len(ranked) < slots:
-        spare = sorted(preventive.keys() - benefit.keys(), key=lambda s: (-preventive[s], s))
-        ranked.extend(spare[:slots - len(ranked)])
-    return [{"deployment_id": did, "ecosystem": slot[0], "package": slot[1], "version": slot[2]}
-            for slot in ranked for did in sorted(groups[slot])]
+    ranked = sorted(benefit, key=lambda slot: (-benefit[slot], slot))
+    spare = sorted(preventive.keys() - benefit.keys(), key=lambda s: (-preventive[s], s))
+    for slot in ranked + spare:
+        yield slot, sorted(groups[slot])
+
+
+def _interval(numbers, ecosystem, bounds):
+    """Bitset of installed and live releases inside a half-open range."""
+    lo, hi = bounds["introduced"], bounds["fixed"]
+    a = bisect_left(numbers, version_key(ecosystem, lo)) if lo is not None else 0
+    b = bisect_left(numbers, version_key(ecosystem, hi)) if hi is not None else len(numbers)
+    return (1 << b) - (1 << a)
+
+
+class _Graph:
+    """Compile release constraints once, in both directions.
+
+    Bit i names the i-th version in package order. Current versions can be
+    yanked, so they participate in constraints but never in the live mask.
+    """
+
+    def __init__(self, deployments, releases, requires):
+        known = defaultdict(set)
+        for dep in deployments.values():
+            for p, text in dep["packages"].items():
+                known[p].add(version_key(p[0], text))
+        self.numbers, self.index, self.names, self.live = {}, {}, {}, {}
+        self.edges = defaultdict(list)
+        self.missing = set()
+        for p, scans in known.items():
+            live = {version_key(p[0], text): text for text in releases.get(p, ())}
+            numbers = self.numbers[p] = sorted(scans | live.keys())
+            self.names[p] = [live.get(v) for v in numbers]
+            self.index[p] = {v: i for i, v in enumerate(numbers)}
+            self.live[p] = sum(1 << self.index[p][v] for v in live)
+
+        # For reverse edges, sweep the required versions. Each interval
+        # toggles a client bit at most twice, avoiding a Cartesian product.
+        reverse = defaultdict(lambda: defaultdict(int))
+        for p, numbers in self.numbers.items():
+            rows = requires.get(p, {})
+            for i, v in enumerate(numbers):
+                for req in rows.get(v, ()):
+                    q = p[0], req["package"]
+                    if q not in known:
+                        self.missing.add((p, i))
+                        continue
+                    mask = _interval(self.numbers[q], p[0], req["range"])
+                    self.edges[p, i].append((q, mask, True))
+                    events = reverse[q, p]
+                    events[0] ^= 1 << i
+                    if mask:
+                        events[(mask & -mask).bit_length() - 1] ^= 1 << i
+                        events[mask.bit_length()] ^= 1 << i
+        for (q, p), events in reverse.items():
+            invalid = 0
+            for j in range(len(self.numbers[q])):
+                invalid ^= events.get(j, 0)
+                if invalid:
+                    self.edges[q, j].append((p, ~invalid, False))
+
+    def position(self, p, text):
+        return self.index[p].get(version_key(p[0], text))
+
+    def closers(self, p, ranges):
+        mask = self.live[p]
+        for bounds in ranges:
+            mask &= ~_interval(self.numbers[p], p[0], bounds)
+        return mask
+
+
+class _Selection:
+    """A deployment's remaining choices after its committed upgrades."""
+
+    def __init__(self, graph, packages):
+        self.graph = graph
+        self.current, self.domains = {}, {}
+        for p, text in packages.items():
+            bit = self.current[p] = 1 << graph.position(p, text)
+            self.domains[p] = bit | (graph.live[p] & -(bit << 1))
+        self.chosen = {}
+
+    def pin(self, domains, p, i):
+        # Previously pinned neighbours already restricted p in the other
+        # direction. Constraints between two unchanged packages never apply.
+        if (p, i) in self.graph.missing:
+            return None
+        remaining = domains.copy()
+        del remaining[p]
+        for q, compatible, required in self.graph.edges.get((p, i), ()):
+            if q in remaining:
+                remaining[q] &= compatible
+                if not remaining[q]:
+                    return None
+            elif required and q not in self.current:
+                return None
+        return remaining
+
+    def accept(self, moves):
+        for p, i in moves.items():
+            if not (self.domains.get(p, 0) & ~self.current.get(p, 0) & (1 << i)):
+                return False
+            self.domains = self.pin(self.domains, p, i)
+            if self.domains is None:
+                return False
+            self.chosen[p] = i
+        return all(mask & self.current[p] for p, mask in self.domains.items())
+
+    def find(self, root, targets, free, budget, limit=30, preferred=None, oldest=False):
+        """Exact extension search. Only branch on packages forced to move.
+
+        A pinned release imposes unary restrictions on all remaining
+        neighbours. If their current versions all survive, leaving them
+        unchanged is a solution. Otherwise every completion must move each
+        forced neighbour, so branch on the one with fewest options first.
+        Within one deployment each new package costs one slot or rides free.
+        """
+        def search(domains, p, mask, spare, left, first=None):
+            if not left:
+                return None
+            paid = free.get(p, 0)
+            if not spare:
+                mask &= paid
+            while mask:
+                if first is not None and mask & (1 << first):
+                    i = first
+                    first = None
+                else:
+                    choices = mask & paid or mask
+                    i = ((choices & -choices) if oldest else choices).bit_length() - 1
+                bit = 1 << i
+                mask ^= bit
+                remaining = self.pin(domains, p, i)
+                if remaining is None:
+                    continue
+                available = spare - int(not (paid & bit))
+                forced = [q for q, options in remaining.items() if not options & self.current[q]]
+                if not forced:
+                    return {p: i}
+                if len(forced) >= left or sum(not (remaining[q] & free.get(q, 0))
+                                              for q in forced) > available:
+                    continue
+                q = min(forced, key=lambda key: remaining[key].bit_count())
+                more = search(remaining, q, remaining[q], available, left - 1)
+                if more is not None:
+                    more[p] = i
+                    return more
+            return None
+
+        mask = targets & self.domains.get(root, 0) & ~self.current[root]
+        return search(self.domains, root, mask, budget, limit, preferred) if mask else None
+
+
+def _eligible(dep, day):
+    return not dep.get("frozen") and day % 7 in dep["windows"]
+
+
+def plan_valid(day, slots, deployments, releases, advisories, exposures, upgrades, requires=None):
+    """Check a recorded decision independently of ranking and tie-breaking."""
+    if not isinstance(upgrades, list):
+        return False
+    graph = _Graph(deployments, releases, requires or {})
+    free, grouped, states = defaultdict(int), defaultdict(dict), {}
+    used = 0
+    for u in upgrades:
+        if not isinstance(u, dict):
+            return False
+        did, p, v = u.get("deployment_id"), (u.get("ecosystem", "plain"), u.get("package")), u.get("version")
+        if not all(isinstance(x, str) for x in (did, *p, v)):
+            return False
+        if did not in deployments or not _eligible(deployments[did], day):
+            return False
+        if p not in deployments[did]["packages"] or p in grouped[did]:
+            return False
+        i = graph.position(p, v)
+        if i is None or graph.names[p][i] != v:
+            return False
+        grouped[did][p] = i
+        used += int(not (free[p] & (1 << i)))
+        if p[0] != "plain":
+            free[p] |= 1 << i
+    if used > slots:
+        return False
+    for did, moves in grouped.items():
+        states[did] = _Selection(graph, deployments[did]["packages"])
+        if not states[did].accept(moves):
+            return False
+    if used == slots:
+        return True
+    masks, checked = {}, set()
+    for e in exposures:
+        did, aid = e["deployment_id"], e["advisory_id"]
+        dep = deployments[did]
+        if not _eligible(dep, day):
+            continue
+        p = e.get("ecosystem", "plain"), e["package"]
+        if aid not in masks:
+            masks[aid] = graph.closers(p, advisories[aid]["ranges"])
+        if not masks[aid] or (did, p, masks[aid]) in checked:
+            continue
+        checked.add((did, p, masks[aid]))
+        if did not in states:
+            states[did] = _Selection(graph, dep["packages"])
+        if states[did].find(p, masks[aid], free, slots - used):
+            return False
+    return True
+
+
+def make_plan(day, slots, deployments, releases, advisories, exposures, requires=None):
+    """Rank by risk, sharing a target's slot across eligible deployments.
+
+    Every package with a possible fix appears in the ranked groups. On a
+    failed preferred fix, search *all* versions closing any open advisory
+    and allow simultaneous changes. A failed extension stays impossible:
+    any later solution plus the intervening additions on this deployment
+    would have fit the earlier budget, including any newly shared slots.
+    """
+    if not slots:
+        return []
+    groups = _ranked_groups(day, deployments, releases, advisories, exposures)
+    if not requires or not any(any(rows.values()) for rows in requires.values()):
+        return [{"deployment_id": did, "ecosystem": slot[0], "package": slot[1], "version": slot[2]}
+                for _, (slot, ids) in zip(range(slots), groups) for did in ids]
+
+    graph = _Graph(deployments, releases, requires)
+    states, free, masks = {}, defaultdict(int), {}
+    fixes = defaultdict(int)
+    for e in exposures:
+        aid = e["advisory_id"]
+        p = e["ecosystem"], e["package"]
+        if aid not in masks:
+            masks[aid] = graph.closers(p, advisories[aid]["ranges"])
+        fixes[e["deployment_id"], p] |= masks[aid]
+
+    result = []
+    for (eco, name, text, _), ids in groups:
+        p = eco, name
+        preferred = graph.position(p, text)
+        if not slots and not free[p]:
+            continue
+        for did in ids:
+            if did not in states:
+                states[did] = _Selection(graph, deployments[did]["packages"])
+            state = states[did]
+            if p in state.chosen:
+                continue
+            targets = fixes[did, p]
+            if not targets:
+                # Preventive moves must be safe without forcing other changes.
+                targets = 1 << preferred
+            moves = state.find(p, targets, free, slots, preferred=preferred,
+                               limit=30 if fixes[did, p] else 1)
+            if not moves:
+                continue
+            if not state.accept(moves):
+                raise RuntimeError("inconsistent simultaneous upgrade")
+            for q, i in moves.items():
+                if not free[q] & (1 << i):
+                    slots -= 1
+                if q[0] != "plain":
+                    free[q] |= 1 << i
+                result.append(dict(deployment_id=did, ecosystem=q[0], package=q[1],
+                                   version=graph.names[q][i]))
+    return result
