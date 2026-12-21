@@ -23,7 +23,17 @@ import httpx
 FEED, SCAN, OPS = "feed-tok", "scan-tok", "ops-tok"
 BASE = ""
 CONTAINER = None
+STRIP_PLAIN = False
 _local = None
+
+
+def _strip(x):
+    """Stage-2 regression: drop `"ecosystem": "plain"` so stage-1 shapes compare equal."""
+    if isinstance(x, dict):
+        return {k: _strip(v) for k, v in x.items() if not (k == "ecosystem" and v == "plain")}
+    if isinstance(x, list):
+        return [_strip(v) for v in x]
+    return x
 
 
 def client():
@@ -74,6 +84,8 @@ def call(method, path, token=None, body=None, key="auto", raw=None, params=None,
         data = r.json() if r.content else None
     except ValueError:
         data = r.text
+    if STRIP_PLAIN:
+        data = _strip(data)
     return r.status_code, data
 
 
@@ -1108,7 +1120,10 @@ def transfer():
     plan = call("POST", "/plans", OPS, {"day": 4, "slots": 2}, key="PX")
     snap = (exposures(), summary(), call("GET", "/deployments/d2", OPS),
             call("GET", "/advisories/A1", OPS))
+    global STRIP_PLAIN
+    keep, STRIP_PLAIN = STRIP_PLAIN, False
     s, doc = call("GET", "/_test/export")
+    STRIP_PLAIN = keep
     check(s == 200 and doc is not None, f"export {s}")
     reset()
     check(summary()["day"] == 0, "reset")
@@ -1211,13 +1226,14 @@ def restart():
 
 
 def main():
-    global BASE, CONTAINER
+    global BASE, CONTAINER, STRIP_PLAIN
     ap = argparse.ArgumentParser()
+    ap.add_argument("--strip-plain", action="store_true")
     ap.add_argument("--base", required=True)
     ap.add_argument("--container")
     ap.add_argument("--only")
     a = ap.parse_args()
-    BASE, CONTAINER = a.base.rstrip("/"), a.container
+    BASE, CONTAINER, STRIP_PLAIN = a.base.rstrip("/"), a.container, a.strip_plain
     only = set(a.only.split(",")) if a.only else None
     passed = failed = 0
     for fn in CHECKS:
