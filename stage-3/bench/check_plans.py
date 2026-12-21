@@ -102,5 +102,27 @@ def run(n):
     print(f"{n} plans, {sum(counts)} replay checks: {counts[1]} valid, {counts[0]} invalid")
 
 
+def impossible_chain():
+    """Many equivalent client versions, with no valid release at the end."""
+    keys = [("plain", f"p{i}") for i in range(30)]
+    versions = [f"1.{i}.0" for i in range(100)]
+    releases = dict.fromkeys(keys, versions)
+    deps = {"d": dict(criticality=5, windows=[0], packages=dict.fromkeys(keys, versions[0]))}
+    requires = {}
+    for i, p in enumerate(keys):
+        child = keys[i + 1][1] if i + 1 < len(keys) else "absent"
+        edge = dict(package=child, range=dict(introduced=versions[1], fixed=None))
+        requires[p] = {version_key(p[0], v): [edge] for v in versions[1:]}
+    adv = {"a": dict(ecosystem="plain", package=keys[0][1], severity=100,
+                     likelihood=100, exploited_day=None,
+                     ranges=[dict(introduced=None, fixed=versions[1])])}
+    active = [dict(deployment_id="d", ecosystem="plain", package=keys[0][1],
+                   advisory_id="a", version=versions[0], fix_by=7)]
+    args = (0, 30, deps, releases, adv, active)
+    assert not make_plan(*args, requires=requires)
+    assert plan_valid(*args, [], requires=requires)
+
+
 if __name__ == "__main__":
+    impossible_chain()
     run(int(sys.argv[1]) if len(sys.argv) > 1 else 2000)

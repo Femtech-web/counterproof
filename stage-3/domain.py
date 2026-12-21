@@ -216,7 +216,7 @@ class _Targets:
 
 
 def _ranked_groups(day: int, deployments: dict, releases: dict,
-              advisories: dict, exposures: list[dict]):
+                   advisories: dict, exposures: list[dict]):
     """Choose one target per deployment/package, then rank groups by benefit.
 
     Deployment packages and available releases use (ecosystem, name) keys.
@@ -397,6 +397,10 @@ class _Selection:
         Within one deployment each new package costs one slot or rides free.
         """
         def search(domains, p, mask, spare, left, first=None):
+            # Different versions often impose identical restrictions. Once
+            # a continuation fails, an equal or smaller budget cannot help.
+            failed = {}
+
             if not left:
                 return None
             paid = free.get(p, 0)
@@ -421,11 +425,15 @@ class _Selection:
                 if len(forced) >= left or sum(not (remaining[q] & free.get(q, 0))
                                               for q in forced) > available:
                     continue
+                signature = tuple(remaining.values())
+                if failed.get(signature, -1) >= available:
+                    continue
                 q = min(forced, key=lambda key: remaining[key].bit_count())
                 more = search(remaining, q, remaining[q], available, left - 1)
                 if more is not None:
                     more[p] = i
                     return more
+                failed[signature] = available
             return None
 
         mask = targets & self.domains.get(root, 0) & ~self.current[root]
@@ -446,7 +454,8 @@ def plan_valid(day, slots, deployments, releases, advisories, exposures, upgrade
     for u in upgrades:
         if not isinstance(u, dict):
             return False
-        did, p, v = u.get("deployment_id"), (u.get("ecosystem", "plain"), u.get("package")), u.get("version")
+        did, v = u.get("deployment_id"), u.get("version")
+        p = u.get("ecosystem", "plain"), u.get("package")
         if not all(isinstance(x, str) for x in (did, *p, v)):
             return False
         if did not in deployments or not _eligible(deployments[did], day):
