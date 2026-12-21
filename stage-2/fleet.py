@@ -3,7 +3,7 @@ from collections import defaultdict
 import re
 
 import domain
-from validation import Error, ID, require
+from validation import ECOSYSTEMS, Error, ID, package_id, require
 
 
 def conflict(code):
@@ -30,6 +30,8 @@ class Fleet:
         self.used_tokens = set(self.callers)
         self.scans = {}
         self.releases = defaultdict(dict)
+        self.yanked = set()
+        self.freezes = defaultdict(list)
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.open = {did: {} for did in self.deployments}
@@ -46,7 +48,8 @@ class Fleet:
 
     def deployment(self, did):
         dep = self.deployments[did]
-        packages = [{"package": p, "version": v} for p, v in sorted(dep["packages"].items())]
+        packages = [{"ecosystem": eco, "package": p, "version": v}
+                    for (eco, p), v in sorted(dep["packages"].items())]
         return {"deployment": {**dep, "deployment_id": did, "team_id": self.teams[did],
                                "last_scan_day": self.scans.get(did), "packages": packages}}
 
@@ -57,13 +60,14 @@ class Fleet:
         """Update membership without resetting a continuous exposure on a version change."""
         adv = self.advisories[aid]
         current = self.open[did]
-        if version is None or not domain.in_ranges(version, adv["ranges"]):
+        if version is None or not domain.in_ranges(adv["ecosystem"], version, adv["ranges"]):
             current.pop(aid, None)
         elif aid in current:
             current[aid]["version"] = version
         else:
             current[aid] = {
-                "deployment_id": did, "advisory_id": aid, "package": adv["package"],
+                "deployment_id": did, "advisory_id": aid,
+                "ecosystem": adv["ecosystem"], "package": adv["package"],
                 "version": version, "opened_day": day, "fix_by": domain.fix_by(day, adv["severity"])
             }
 
@@ -71,6 +75,8 @@ class Fleet:
         target = query.get("deployment_id")
         if target is not None:
             self.check_deployment(target, caller)
+        eco = query.get("ecosystem")
+        require(eco is None or eco in ECOSYSTEMS)
         size = query.get("limit", "100")
         require(re.fullmatch("[0-9]+", size))
         size = size.lstrip("0")
@@ -87,9 +93,11 @@ class Fleet:
             for aid in sorted(self.open[did]):
                 if (did, aid) <= start:
                     continue
+                entry = self.open[did][aid]
+                if eco is not None and entry["ecosystem"] != eco:
+                    continue
                 if len(results) == limit:
                     return {"exposures": results, "has_more": True}
-                entry = self.open[did][aid]
                 results.append({**entry, "overdue": self.day > entry["fix_by"],
                                 "exploited": self.advisories[aid]["exploited_day"] is not None})
         return {"exposures": results, "has_more": False}
@@ -133,18 +141,40 @@ class Fleet:
         return 200, {"token": {k: v for k, v in body.items() if k != "token"}}
 
     def post_releases(self, _, body):
-        versions = self.releases[body["package"]]
-        if body["version"] in versions:
+        pkg = package_id(body)
+        versions = self.releases[pkg]
+        key = domain.version_key(pkg[0], body["version"])
+        if key in versions:
             conflict("already_released")
-        versions[body["version"]] = body["day"]
-        return 201, {"release": body}
+        versions[key] = body["version"]
+        return 201, {"release": {"ecosystem": pkg[0], **body}}
+
+    def post_yanks(self, _, body):
+        pkg = package_id(body)
+        key = domain.version_key(pkg[0], body["version"])
+        spelling = self.releases.get(pkg, {}).get(key)
+        if spelling is None:
+            conflict("unknown_release")
+        if (pkg, key) in self.yanked:
+            conflict("already_yanked")
+        self.yanked.add((pkg, key))
+        return 200, {"yank": {**body, "ecosystem": pkg[0], "version": spelling}}
+
+    def post_freezes(self, caller, body):
+        did = body["deployment_id"]
+        self.check_deployment(did, caller)
+        self.freezes[did].append((body["from"], body["until"]))
+        return 201, {"freeze": body}
+
+    def frozen(self, did, day):
+        return any(start <= day <= end for start, end in self.freezes.get(did, ()))
 
     def post_advisories(self, _, body):
-        aid, pkg, day = body["advisory_id"], body["package"], body["day"]
+        aid, pkg, day = body["advisory_id"], package_id(body), body["day"]
         if aid in self.advisories:
             conflict("already_exists")
         self.advisories[aid] = {
-            "package": pkg, "ranges": body["ranges"], "severity": body["severity"],
+            "ecosystem": pkg[0], "package": pkg[1], "ranges": body["ranges"], "severity": body["severity"],
             "likelihood": body["likelihood"], "published_day": day, "exploited_day": None
         }
         self.by_package[pkg].append(aid)
@@ -161,8 +191,8 @@ class Fleet:
         return 200, self.advisory(aid)
 
     def post_scans(self, did, body):
-        packages = {p["package"]: p["version"] for p in body["packages"]}
-        if any(v not in self.releases.get(p, {}) for p, v in packages.items()):
+        packages = {package_id(p): p["version"] for p in body["packages"]}
+        if any(domain.version_key(p[0], v) not in self.releases.get(p, {}) for p, v in packages.items()):
             conflict("unknown_release")
         previous = self.deployments[did]["packages"]
         for pkg in previous.keys() | packages.keys():
@@ -185,8 +215,11 @@ class Fleet:
             conflict("already_planned")
         upgrades = []
         if slots:
-            releases = {p: list(versions) for p, versions in self.releases.items()}
+            deployments = {did: {**dep, "frozen": self.frozen(did, day)}
+                           for did, dep in self.deployments.items()}
+            releases = {p: [text for key, text in versions.items() if (p, key) not in self.yanked]
+                        for p, versions in self.releases.items()}
             exposures = [entry for group in self.open.values() for entry in group.values()]
-            upgrades = domain.make_plan(day, slots, self.deployments, releases, self.advisories, exposures)
+            upgrades = domain.make_plan(day, slots, deployments, releases, self.advisories, exposures)
         self.planned.add(day)
         return 201, {"plan": {**body, "upgrades": upgrades}}

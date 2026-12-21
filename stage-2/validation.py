@@ -2,11 +2,12 @@
 import json
 import re
 
-from domain import parse_version, valid_range
+import domain
 
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 
 
 class Error(Exception):
@@ -58,11 +59,17 @@ def token(value):
     require(isinstance(value, str) and value and not re.search(r"[\ud800-\udfff]", value))
 
 
+def package_id(obj):
+    return obj.get("ecosystem", "plain"), obj["package"]
+
+
 def package(obj):
     name = obj["package"]
     require(isinstance(name, str) and NAME.fullmatch(name))
+    eco = obj.get("ecosystem", "plain")
+    require(eco in ECOSYSTEMS)
     if "version" in obj:
-        require(parse_version(obj["version"]) is not None)
+        require(domain.version_key(eco, obj["version"]) is not None)
 
 
 def settings(obj):
@@ -103,9 +110,11 @@ def reset(body):
         ids.add(dep["deployment_id"])
 
 
-def mutation(action, body):
+def mutation(action, body, *, legacy=False):
     require(isinstance(body, dict))
     integer(body.get("day"), 0)
+    optional = () if legacy else ("ecosystem",)
+    require(not legacy or action not in ("freezes", "yanks"))
     if action == "tokens":
         fields(body, ("day", "token"), ("role", "team_id"))
         require(("role" in body) != ("team_id" in body))
@@ -114,11 +123,16 @@ def mutation(action, body):
             require(body["role"] in ("feed", "scanner"))
         else:
             identifier(body["team_id"])
-    elif action == "releases":
-        fields(body, ("day", "package", "version"))
+    elif action in ("releases", "yanks"):
+        fields(body, ("day", "package", "version"), optional)
         package(body)
+    elif action == "freezes":
+        fields(body, ("deployment_id", "from", "until", "day"))
+        identifier(body["deployment_id"])
+        integer(body["from"], body["day"])
+        integer(body["until"], body["from"])
     elif action == "advisories":
-        fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"))
+        fields(body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood"), optional)
         identifier(body["advisory_id"])
         package(body)
         integer(body["severity"], 0, 100)
@@ -126,7 +140,7 @@ def mutation(action, body):
         require(isinstance(body["ranges"], list) and 1 <= len(body["ranges"]) <= 10)
         for interval in body["ranges"]:
             fields(interval, ("introduced", "fixed"))
-            require(valid_range(interval))
+            require(domain.valid_range(body.get("ecosystem", "plain"), interval))
     elif action == "exploited":
         fields(body, ("day",))
     elif action == "scans":
@@ -134,10 +148,11 @@ def mutation(action, body):
         require(isinstance(body["packages"], list))
         names = set()
         for entry in body["packages"]:
-            fields(entry, ("package", "version"))
+            fields(entry, ("package", "version"), optional)
             package(entry)
-            require(entry["package"] not in names)
-            names.add(entry["package"])
+            identity = package_id(entry)
+            require(identity not in names)
+            names.add(identity)
     elif action == "changes":
         fields(body, ("day",), ("criticality", "windows"))
         require(len(body) > 1)
