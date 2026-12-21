@@ -1,7 +1,7 @@
 """The current fleet, rebuilt from the journal after a restart."""
-from bisect import bisect_right
+from bisect import bisect_right, insort_right
 from collections import defaultdict
-from dataclasses import dataclass
+from operator import itemgetter
 import re
 
 import domain
@@ -12,12 +12,8 @@ def conflict(code):
     raise Error(409, code)
 
 
-@dataclass
-class SummaryDelta:
-    count: int = 0
-    overdue: int = 0
-    exploited: int = 0
-    risk: int = 0
+DAY = itemgetter(0)
+MOMENT = itemgetter(0, 1)
 
 
 class Fleet:
@@ -46,9 +42,15 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.open = {did: {} for did in self.deployments}
-        self.summary_changes = defaultdict(SummaryDelta)
+        self.sequence = 0
+        self.revisions = defaultdict(list)
+        self.advisory_events = []
+        self.local_events = defaultdict(list)
+        self.prior_views = defaultdict(list)
+        self.reported = {}
+        self.acceptances = defaultdict(list)
         self.history_floor = 0
-        self.opened_by_ecosystem = {}
+        self.import_floor = 0
         self.history = {did: [] for did in self.deployments}
         for did in self.deployments:
             self.snapshot(did, 0)
@@ -64,36 +66,38 @@ class Fleet:
             raise Error(404, "not_found")
 
     def snapshot(self, did, day):
-        # Scans replace package maps and changes replace windows. Share both
-        # across snapshots and keep only opening days from mutable exposures.
+        # Package, window and opening maps are replaced, never edited in place.
         timeline = self.history[did]
         if timeline and timeline[-1][0] == day:
             timeline.pop()
-        # Changing a scanned version alone changes neither the opening
-        # dates nor the ecosystem index. Reuse it until membership changes.
-        opened = self.opened_by_ecosystem.get(did)
-        if opened is None:
-            opened = {}
-            for aid, entry in self.open[did].items():
-                opened.setdefault(entry["ecosystem"], {})[aid] = entry["opened_day"]
-            self.opened_by_ecosystem[did] = opened
-        timeline.append((day, self.deployments[did].copy(), self.scans.get(did), opened))
+        timeline.append((day, self.deployments[did].copy(), self.scans.get(did), self.open[did]))
 
-    def at(self, did, day):
+    def at(self, did, day, known=None):
         timeline = self.history[did]
-        index = bisect_right(timeline, day, key=lambda row: row[0]) - 1
-        return timeline[index][1:]
+        if known is not None:
+            views = self.prior_views.get(did, ())
+            index = bisect_right(views, known, key=DAY)
+            if index < len(views):
+                timeline = views[index][1]
+        return timeline[bisect_right(timeline, day, key=DAY) - 1][1:]
 
-    def read_day(self, query):
-        if "as_of" not in query:
-            return self.day
-        value = query["as_of"]
+    def parse_day(self, value, minimum):
         require(re.fullmatch("[0-9]+", value))
         digits = value.lstrip("0") or "0"
         require(len(digits) <= len(str(self.day)))
         day = int(digits)
-        require(self.history_floor <= day <= self.day)
+        require(minimum <= day <= self.day)
         return day
+
+    def read_day(self, query):
+        return self.parse_day(query["as_of"], self.history_floor) if "as_of" in query else self.day
+
+    def read_view(self, query):
+        day = self.read_day(query)
+        if "known" not in query:
+            return day, self.day
+        require("as_of" in query)
+        return day, self.parse_day(query["known"], max(day, self.import_floor))
 
     def deployment(self, did, query=None):
         if query is None:
@@ -128,24 +132,82 @@ class Fleet:
     def advisory(self, aid):
         return {"advisory": {"advisory_id": aid, **self.advisories[aid]}}
 
-    def reconcile(self, did, aid, version, day):
-        """Update membership without resetting a continuous exposure on a version change."""
-        adv = self.advisories[aid]
-        current = self.open[did]
-        if version is None or not domain.in_ranges(adv["ecosystem"], version, adv["ranges"]):
-            if aid in current:
-                self.account(current.pop(aid), day, -1)
-                self.opened_by_ecosystem.pop(did, None)
-        elif aid in current:
-            current[aid]["version"] = version
+    def revision(self, aid, moment):
+        versions = self.revisions[aid]
+        index = bisect_right(versions, moment, key=MOMENT)
+        return versions[index - 1][2] if index else None
+
+    @staticmethod
+    def reconcile(opened, aid, adv, version, day):
+        if (version is not None and adv and adv["withdrawn_day"] is None
+                and domain.in_ranges(adv["ecosystem"], version, adv["ranges"])):
+            opened.setdefault(aid, day)
         else:
-            current[aid] = {
-                "deployment_id": did, "advisory_id": aid,
-                "ecosystem": adv["ecosystem"], "package": adv["package"],
-                "version": version, "opened_day": day, "fix_by": domain.fix_by(day, adv["severity"])
-            }
-            self.account(current[aid], day, 1)
-            self.opened_by_ecosystem.pop(did, None)
+            opened.pop(aid, None)
+
+    def apply_event(self, did, event):
+        """Apply one scan, deployment change or advisory revision in effective order."""
+        day, seq, kind, data = event
+        dep = self.deployments[did]
+        packages = dep["packages"]
+        if kind == "advisory":
+            aid, adv = data
+            pkg = package_id(adv)
+            if pkg not in packages:
+                return
+            opened = self.open[did].copy()
+            self.reconcile(opened, aid, adv, packages[pkg], day)
+            if opened == self.open[did]:
+                return
+            self.open[did] = opened
+        elif kind == "scan":
+            opened = self.open[did].copy()
+            for pkg in packages.keys() | data.keys():
+                if packages.get(pkg) != data.get(pkg):
+                    for aid in self.by_package.get(pkg, ()):
+                        adv = self.revision(aid, (day, seq))
+                        self.reconcile(opened, aid, adv, data.get(pkg), day)
+            if opened != self.open[did]:
+                self.open[did] = opened
+            dep["packages"] = data
+            self.scans[did] = day
+        else:
+            dep.update(data)
+        self.snapshot(did, day)
+
+    def local_event(self, did, day, kind, data):
+        event = (day, self.sequence, kind, data)
+        events = self.local_events[did]
+        insort_right(events, event, key=MOMENT)
+        if day >= self.day:
+            self.apply_event(did, event)
+            return
+
+        # A late scan follows every previously accepted event of its day.
+        # Preserve the pre-correction timeline for earlier knowledge cutoffs.
+        views = self.prior_views[did]
+        timeline = self.history[did]
+        if not views or views[-1][0] != self.day:
+            views.append((self.day, timeline.copy()))
+        del timeline[bisect_right(timeline, day, key=DAY):]
+        _, dep, scanned, self.open[did] = timeline[-1]
+        self.deployments[did] = dep.copy()
+        self.scans[did] = scanned
+        self.apply_event(did, event)
+        later = events[bisect_right(events, day, key=DAY):]
+        later += self.advisory_events[bisect_right(self.advisory_events, day, key=DAY):]
+        for change in sorted(later, key=MOMENT):
+            self.apply_event(did, change)
+
+    def accepted_until(self, did, aid, day):
+        periods = self.acceptances.get((did, aid), ())
+        return max((end for start, end in periods if start <= day <= end), default=None)
+
+    def exposure_terms(self, did, aid, opened, day, known):
+        severity = self.revision(aid, (day, self.sequence))["severity"]
+        due = domain.fix_by(opened, severity)
+        flagged = self.advisories[aid]["exploited_day"] if self.reported.get(aid, known + 1) <= known else None
+        return severity, due, flagged, self.accepted_until(did, aid, day)
 
     def exposures(self, caller, query):
         target = query.get("deployment_id")
@@ -162,77 +224,62 @@ class Fleet:
         if "after" in query:
             start = tuple(query["after"].split("/"))
             require(len(start) == 2 and all(ID.fullmatch(part) for part in start))
-        day = self.read_day(query)
+        day, known = self.read_view(query)
         results = []
         for did in ([target] if target is not None else sorted(self.open)):
             if did < start[0] or (caller.startswith("team:") and caller != "team:" + self.teams[did]):
                 continue
-            dep, _, groups = self.at(did, day)
-            if eco is not None:
-                opened = groups.get(eco, {})
-            else:
-                opened = {aid: since for group in groups.values() for aid, since in group.items()}
+            dep, _, opened = self.at(did, day, known)
             via = None
             for aid in sorted(opened):
                 if (did, aid) <= start:
                     continue
                 adv = self.advisories[aid]
                 pkg = package_id(adv)
+                if eco is not None and pkg[0] != eco:
+                    continue
                 if len(results) == limit:
                     return {"exposures": results, "has_more": True}
                 if via is None:
                     via = self.roots(dep["packages"])
-                due = domain.fix_by(opened[aid], adv["severity"])
-                flagged = adv["exploited_day"]
+                _, due, flagged, until = self.exposure_terms(did, aid, opened[aid], day, known)
                 results.append({"deployment_id": did, "advisory_id": aid,
                                 "ecosystem": pkg[0], "package": pkg[1],
                                 "version": dep["packages"][pkg], "via": via[pkg],
-                                "opened_day": opened[aid], "fix_by": due, "overdue": day > due,
+                                "opened_day": opened[aid], "fix_by": due, "overdue": until is None and day > due,
+                                "accepted_until": until,
                                 "exploited": flagged is not None and flagged <= day})
         return {"exposures": results, "has_more": False}
 
-    def account(self, entry, day, sign):
-        """Add or remove an exposure's contribution from this day onward.
-
-        Before a weight change, remove the old contribution, including its
-        future overdue step. Then schedule the replacement with the new weight.
-        """
-        adv = self.advisories[entry["advisory_id"]]
-        criticality = self.deployments[entry["deployment_id"]]["criticality"]
-        due = entry["fix_by"]
-        flagged = adv["exploited_day"]
-        amount = sign * domain.weight(criticality, adv["severity"], flagged, due, day)
-        delta = self.summary_changes[day]
-        delta.count += sign
-        delta.exploited += sign * (flagged is not None and flagged <= day)
-        delta.risk += amount
-        if day > due:
-            delta.overdue += sign
-        else:
-            later = self.summary_changes[due + 1]
-            later.overdue += sign
-            later.risk += 4 * amount
-
     def summary(self, query=None):
-        day = self.read_day(query or {})
-        if self.cached_summary is None or self.cached_summary["day"] != day:
-            count = overdue = exploited = risk = 0
-            for when, delta in self.summary_changes.items():
-                if when <= day:
-                    count += delta.count
-                    overdue += delta.overdue
-                    exploited += delta.exploited
-                    risk += delta.risk
-            self.cached_summary = {"day": day, "open_exposures": count, "overdue": overdue,
-                                   "exploited_open": exploited, "risk": risk}
-        return self.cached_summary
+        day, known = self.read_view(query or {})
+        if self.cached_summary and self.cached_summary[0] == (day, known):
+            return self.cached_summary[1]
+        count = overdue = exploited = risk = 0
+        for did in self.deployments:
+            dep, _, opened = self.at(did, day, known)
+            count += len(opened)
+            for aid, start in opened.items():
+                severity, due, flagged, until = self.exposure_terms(did, aid, start, day, known)
+                exploited += flagged is not None and flagged <= day
+                if until is None:
+                    overdue += day > due
+                    risk += domain.weight(dep["criticality"], severity, flagged, due, day)
+        result = {"day": day, "open_exposures": count, "overdue": overdue,
+                  "exploited_open": exploited, "risk": risk}
+        self.cached_summary = (day, known), result
+        return result
 
-    def apply(self, action, target, body):
+    def apply(self, action, target, body, *, strict_time=False):
         day = body["day"]
-        if day < self.day:
+        minimum = self.day
+        if action == "scans" and not strict_time:
+            minimum = max(self.import_floor, self.day - 14)
+        if day < minimum:
             conflict("stale_time")
+        self.sequence += 1
         status, result = getattr(self, "post_" + action)(target, body)
-        self.day = day
+        self.day = max(self.day, day)
         self.cached_summary = None
         return status, result
 
@@ -283,54 +330,68 @@ class Fleet:
         aid, pkg, day = body["advisory_id"], package_id(body), body["day"]
         if aid in self.advisories:
             conflict("already_exists")
-        self.advisories[aid] = {
-            "ecosystem": pkg[0], "package": pkg[1], "ranges": body["ranges"], "severity": body["severity"],
-            "likelihood": body["likelihood"], "published_day": day, "exploited_day": None
-        }
         self.by_package[pkg].append(aid)
-        for did, dep in self.deployments.items():
-            if pkg in dep["packages"]:
-                self.reconcile(did, aid, dep["packages"][pkg], day)
-                if aid in self.open[did]:
-                    self.snapshot(did, day)
+        self.publish_revision(aid, day, {
+            "ecosystem": pkg[0], "package": pkg[1], "ranges": body["ranges"], "severity": body["severity"],
+            "likelihood": body["likelihood"], "published_day": day, "exploited_day": None,
+            "amended_day": None, "withdrawn_day": None
+        })
         return 201, self.advisory(aid)
 
-    def post_exploited(self, aid, body):
+    def publish_revision(self, aid, day, adv):
+        self.advisories[aid] = adv
+        self.revisions[aid].append((day, self.sequence, adv))
+        event = (day, self.sequence, "advisory", (aid, adv))
+        self.advisory_events.append(event)
+        for did in self.deployments:
+            self.apply_event(did, event)
+
+    def active_advisory(self, aid):
         adv = self.advisories[aid]
+        if adv["withdrawn_day"] is not None:
+            conflict("withdrawn")
+        return adv
+
+    def post_amendments(self, aid, body):
+        adv = self.active_advisory(aid)
+        changes = {k: v for k, v in body.items() if k != "day"}
+        self.publish_revision(aid, body["day"], {**adv, **changes, "amended_day": body["day"]})
+        return 200, self.advisory(aid)
+
+    def post_withdrawal(self, aid, body):
+        adv = self.active_advisory(aid)
+        self.publish_revision(aid, body["day"], {**adv, "withdrawn_day": body["day"]})
+        return 200, self.advisory(aid)
+
+    def post_exploited(self, aid, body):
+        adv = self.active_advisory(aid)
         if adv["exploited_day"] is not None:
             conflict("already_exploited")
-        affected = [entries[aid] for entries in self.open.values() if aid in entries]
-        for entry in affected:
-            self.account(entry, body["day"], -1)
-        adv["exploited_day"] = body["day"]
-        for entry in affected:
-            self.account(entry, body["day"], 1)
+        since = body.get("since", body["day"])
+        if since < adv["published_day"]:
+            conflict("before_publication")
+        self.reported[aid] = body["day"]
+        self.advisories[aid] = {**adv, "exploited_day": since}
         return 200, self.advisory(aid)
+
+    def post_acceptances(self, caller, body):
+        did, aid = body["deployment_id"], body["advisory_id"]
+        self.check_deployment(did, caller)
+        if aid not in self.open[did]:
+            conflict("not_exposed")
+        self.acceptances[did, aid].append((body["day"], body["until"]))
+        return 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
+                                    "from": body["day"], "until": body["until"]}}
 
     def post_scans(self, did, body):
         packages = {package_id(p): p["version"] for p in body["packages"]}
         if any(domain.version_key(p[0], v) not in self.releases.get(p, {}) for p, v in packages.items()):
             conflict("unknown_release")
-        previous = self.deployments[did]["packages"]
-        for pkg in previous.keys() | packages.keys():
-            if previous.get(pkg) != packages.get(pkg):
-                for aid in self.by_package.get(pkg, ()):
-                    self.reconcile(did, aid, packages.get(pkg), body["day"])
-        self.deployments[did]["packages"] = packages
-        self.scans[did] = body["day"]
-        self.snapshot(did, body["day"])
+        self.local_event(did, body["day"], "scan", packages)
         return 200, self.deployment(did)
 
     def post_changes(self, did, body):
-        if "criticality" in body:
-            for entry in self.open[did].values():
-                self.account(entry, body["day"], -1)
-            self.deployments[did]["criticality"] = body["criticality"]
-            for entry in self.open[did].values():
-                self.account(entry, body["day"], 1)
-        if "windows" in body:
-            self.deployments[did]["windows"] = body["windows"]
-        self.snapshot(did, body["day"])
+        self.local_event(did, body["day"], "settings", {k: v for k, v in body.items() if k != "day"})
         return 200, self.deployment(did)
 
     def plan_inputs(self, day):
@@ -338,7 +399,17 @@ class Fleet:
                        for did, dep in self.deployments.items()}
         releases = {p: [text for key, text in versions.items() if (p, key) not in self.yanked]
                     for p, versions in self.releases.items()}
-        exposures = [entry for group in self.open.values() for entry in group.values()]
+        exposures = []
+        for did, opened in self.open.items():
+            for aid, start in opened.items():
+                adv = self.advisories[aid]
+                pkg = package_id(adv)
+                exposures.append({
+                    "deployment_id": did, "advisory_id": aid, "ecosystem": pkg[0], "package": pkg[1],
+                    "version": deployments[did]["packages"][pkg], "opened_day": start,
+                    "fix_by": domain.fix_by(start, adv["severity"]),
+                    "accepted_until": self.accepted_until(did, aid, day)
+                })
         return deployments, releases, self.advisories, exposures
 
     def post_plans(self, _, body):
