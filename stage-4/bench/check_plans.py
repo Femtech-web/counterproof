@@ -38,6 +38,8 @@ def instance(rng):
         deps[did] = dict(criticality=3, packages=packages, frozen=rng.random() < .1,
                          windows=[1] if rng.random() < .1 else [0])
     active = list(scan(0, deps, advisories, grouped, {}).values())
+    for entry in active:
+        entry["accepted_until"] = rng.choice([None, None, 0, 10])
     return (0, rng.randint(0, 6), deps, releases, advisories, active), requires
 
 
@@ -61,6 +63,7 @@ def enumerate_legal(args, requires):
                     break
             else:
                 closes = {package(e) for e in exposures if e["deployment_id"] == did
+                          and e["accepted_until"] is None
                           and not in_ranges(e["ecosystem"], after[package(e)],
                                             advisories[e["advisory_id"]]["ranges"])}
                 legal[did][changes] = closes

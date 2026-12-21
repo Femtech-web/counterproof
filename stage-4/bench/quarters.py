@@ -1,4 +1,4 @@
-"""Compare the Stage 3 starting policy with make_plan in the kit simulator.
+"""Compare the Stage 4 starting policy with make_plan in the kit simulator.
 
 Set PYTHONPATH to the kit's challenges/exposure/test and use its Python.
 This adapter calls Fleet in process. World checks plans, exposures and loss,
@@ -12,7 +12,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import domain
 from fleet import Fleet
-import world_3
+import world_4
 
 
 def starting_plan(day, slots, deployments, releases, advisories, exposures, requires):
@@ -20,6 +20,8 @@ def starting_plan(day, slots, deployments, releases, advisories, exposures, requ
     graph = domain._Graph(deployments, releases, requires)
     states, masks, ranked = {}, {}, []
     for e in exposures:
+        if e.get("accepted_until") is not None:
+            continue
         did, aid = e["deployment_id"], e["advisory_id"]
         dep, adv = deployments[did], advisories[aid]
         if not domain._eligible(dep, day):
@@ -107,14 +109,15 @@ class Local:
 
 def compare(seeds):
     totals = [0, 0]
-    for profile in world_3.PROFILES:
+    for profile in world_4.PROFILES:
         for seed in seeds:
-            quarter = world_3.make_quarter(seed, profile=profile)
+            quarter = world_4.make_quarter(seed, profile=profile)
             for i, policy in enumerate((starting_plan, domain.make_plan)):
                 adapter = Local(policy)
-                result = world_3.World(quarter, adapter).play()
+                result = world_4.World(quarter, adapter).play()
                 totals[i] += result.loss
                 print(f"{profile} {seed} {policy.__name__} days={result.days} loss={result.loss} "
+                      f"mean_ms={sum(adapter.times)/len(adapter.times):.2f} "
                       f"max_ms={max(adapter.times):.2f}", flush=True)
     print(f"starting={totals[0]} planner={totals[1]} ratio={totals[1]/totals[0]:.5f}")
 

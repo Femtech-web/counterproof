@@ -148,11 +148,13 @@ class _Targets:
         self.latest = self.position[max(live)]
         self.spans = {}
         self.cost = {}
+        self.bits = {}
         # Each advisory has one bit. Flipping it at both ends of every merged
         # slice preserves membership even for zero severity and disjoint ranges.
         flips = [0] * (len(numbers) + 1)
         delta = [0] * len(flips)
         for bit, (aid, a) in enumerate(advisories):
+            self.bits[aid] = 1 << bit
             spans = self.spans[aid] = _spans(numbers, a["ranges"], ecosystem)
             severity = a["severity"]
             if a["exploited_day"] is not None and a["exploited_day"] <= day:
@@ -183,10 +185,23 @@ class _Targets:
         return self.choices[key]
 
     def _score(self, current, due, day, horizon):
-        mask = self.affected[current]
-        before = self.base[current] * horizon
+        # Only unaccepted exposures may justify a fix. Discount accepted
+        # advisories on both sides when comparing possible versions.
+        mask = 0
+        before = 0
+        accepted = []
+        for aid, deadline in due:
+            if deadline is None:
+                accepted.append(aid)
+            else:
+                mask |= self.bits[aid]
+                before += self.cost[aid] * horizon
+        if not mask:
+            return None
         extra = None
         for aid, deadline in due:
+            if deadline is None:
+                continue
             late = min(horizon, day + horizon - 1 - deadline)
             if late <= 0:
                 continue
@@ -203,6 +218,12 @@ class _Targets:
         if self.last_clear > current:
             return before, self.versions[self.last_clear]
 
+        for aid in accepted:
+            if extra is None:
+                extra = [0] * (len(self.versions) + 1)
+            for start, stop in self.spans[aid]:
+                extra[start] -= self.cost[aid] * horizon
+                extra[stop] += self.cost[aid] * horizon
         best, penalty = None, 0
         for i, affected in enumerate(self.affected):
             if extra is not None:
@@ -224,12 +245,15 @@ def _ranked_groups(day: int, deployments: dict, releases: dict,
     """
     by_package = defaultdict(list)
     for aid, advisory in advisories.items():
+        if advisory.get("withdrawn_day") is not None:
+            continue
         key = advisory["ecosystem"], advisory["package"]
         by_package[key].append((aid, advisory))
     due = defaultdict(list)
     for e in exposures:
         key = e["ecosystem"], e["package"]
-        due[e["deployment_id"], key].append((e["advisory_id"], e["fix_by"]))
+        deadline = e["fix_by"] if e.get("accepted_until") is None else None
+        due[e["deployment_id"], key].append((e["advisory_id"], deadline))
 
     weekday = day % 7
     installed = defaultdict(list)
@@ -485,6 +509,8 @@ def plan_valid(day, slots, deployments, releases, advisories, exposures, upgrade
         return True
     masks, checked = {}, set()
     for e in exposures:
+        if e.get("accepted_until") is not None:
+            continue
         did, aid = e["deployment_id"], e["advisory_id"]
         dep = deployments[did]
         if not _eligible(dep, day):
@@ -522,6 +548,8 @@ def make_plan(day, slots, deployments, releases, advisories, exposures, requires
     states, free, masks = {}, defaultdict(int), {}
     fixes = defaultdict(int)
     for e in exposures:
+        if e.get("accepted_until") is not None:
+            continue
         aid = e["advisory_id"]
         p = e["ecosystem"], e["package"]
         if aid not in masks:
