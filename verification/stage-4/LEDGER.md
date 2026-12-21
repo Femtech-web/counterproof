@@ -102,7 +102,7 @@ Interpretations (Verifier), written before any candidate exists:
 | S4-REG2 | stage-2 | every stage-2 requirement still holds (dashboard incl.) | check_s2.py via reg_s4 s2 | REG2 | unverified |
 | S4-REG1 | stage-1 | every stage-1 requirement still holds (except replaced scan stale rule, K12) | check_s1.py via reg_s4 s1 --strip-plain, `stale` excluded | REG1 | unverified |
 
-Pre-candidate tooling run (23:58–00:05 UTC) at S4-C0 7e7d5fdb158fd12e6f7fda0069270857ee9dc00e (unchanged stage-3 copy), image
+Pre-candidate tooling run (23:37–23:43 UTC) at S4-C0 7e7d5fdb158fd12e6f7fda0069270857ee9dc00e (unchanged stage-3 copy), image
 `s4v-7e7d5fd` built from its `stage-4/` per RUN.md, on :18101. These runs count for no row.
 - `check_s4.py --base :18101 --s3-base :18098 (stage-3 afb8e61 image)`: 2 passed (failed_upgrade, restart_s4), 20 failed, as
   expected (no amendments/withdrawals/acceptances/`since`/`known`; scans 2+ days back refused). The stage-3 export ->
