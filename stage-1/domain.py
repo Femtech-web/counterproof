@@ -98,6 +98,7 @@ class _Targets:
 
     def __init__(self, day, versions, advisories):
         self.versions = sorted(versions, key=parse_version)
+        self.choices = {}
         self.position = {v: i for i, v in enumerate(self.versions)}
         numbers = [parse_version(v) for v in self.versions]
         self.spans = {}
@@ -128,6 +129,14 @@ class _Targets:
 
     def best(self, current, due, day, horizon):
         """Estimate net risk saved over the scheduling horizon by the best target."""
+        # Within this plan, deployments sharing a release, horizon and due
+        # dates have identical choices. Criticality scales the result later.
+        key = current, horizon, tuple(due)
+        if key not in self.choices:
+            self.choices[key] = self._score(current, due, day, horizon)
+        return self.choices[key]
+
+    def _score(self, current, due, day, horizon):
         mask = self.affected[current]
         before = self.base[current] * horizon
         extra = None
