@@ -44,4 +44,4 @@ Interpretations (Verifier):
 | S2-REG | §1–§14 | every stage-1 requirement still holds (plain) | check_s1.py --strip-plain | REG | unverified |
 | T22 | Official | shipped stage-2 harness + stage-1 regression; isolated final | harness --stage 2 | OFF | unverified |
 
-Pre-candidate note (21:50 WAT): main 89305be does not build from its own folder (stage-2/dashboard.html untracked; Dockerfile COPYs it). With that file added in a scratch copy outside the repo: check_s2 14/14, check_s1 --strip-plain 33/33. These runs count for no row.
+Pre-candidate note (21:40 WAT): main 89305be does not build from its own folder (stage-2/dashboard.html untracked; Dockerfile COPYs it). With that file added in a scratch copy outside the repo: check_s2 14/14, check_s1 --strip-plain 33/33. These runs count for no row.
