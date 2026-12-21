@@ -1,5 +1,5 @@
 """The current fleet, rebuilt from the journal after a restart."""
-from bisect import bisect_right, insort_right
+from bisect import bisect_left, bisect_right, insort_right
 from collections import defaultdict
 from operator import itemgetter
 import re
@@ -14,6 +14,34 @@ def conflict(code):
 
 DAY = itemgetter(0)
 MOMENT = itemgetter(0, 1)
+
+
+class Openings(dict):
+    """Opening days with a cumulative advisory bitset for each distinct day."""
+
+    def __init__(self, entries, bits, *, previous=None, added=None):
+        super().__init__(entries)
+        if previous is not None:
+            # A single publication adds at the end of the effective timeline.
+            # Earlier cumulative masks can be shared with the previous snapshot.
+            day = entries[added]
+            self.days = previous.days.copy()
+            self.masks = previous.masks.copy()
+            if not self.days or self.days[-1] != day:
+                self.days.append(day)
+                self.masks.append(self.masks[-1])
+            self.masks[-1] |= bits[added]
+            return
+        days = defaultdict(int)
+        for aid, day in entries.items():
+            days[day] |= bits[aid]
+        self.days = sorted(days)
+        self.masks = [0]
+        for day in self.days:
+            self.masks.append(self.masks[-1] | days[day])
+
+    def before(self, day):
+        return self.masks[bisect_left(self.days, day)]
 
 
 class Fleet:
@@ -41,14 +69,15 @@ class Fleet:
         self.freezes = defaultdict(list)
         self.advisories = {}
         self.by_package = defaultdict(list)
-        self.open = {did: {} for did in self.deployments}
+        self.bits = {}
+        self.open = {did: Openings({}, self.bits) for did in self.deployments}
         self.sequence = 0
         self.revisions = defaultdict(list)
         self.advisory_events = []
         self.local_events = defaultdict(list)
         self.prior_views = defaultdict(list)
         self.reported = {}
-        self.acceptances = defaultdict(list)
+        self.acceptances = defaultdict(lambda: defaultdict(list))
         self.history_floor = 0
         self.import_floor = 0
         self.history = {did: [] for did in self.deployments}
@@ -159,7 +188,10 @@ class Fleet:
             self.reconcile(opened, aid, adv, packages[pkg], day)
             if opened == self.open[did]:
                 return
-            self.open[did] = opened
+            if aid in opened:
+                self.open[did] = Openings(opened, self.bits, previous=self.open[did], added=aid)
+            else:
+                self.open[did] = Openings(opened, self.bits)
         elif kind == "scan":
             opened = self.open[did].copy()
             for pkg in packages.keys() | data.keys():
@@ -168,7 +200,7 @@ class Fleet:
                         adv = self.revision(aid, (day, seq))
                         self.reconcile(opened, aid, adv, data.get(pkg), day)
             if opened != self.open[did]:
-                self.open[did] = opened
+                self.open[did] = Openings(opened, self.bits)
             dep["packages"] = data
             self.scans[did] = day
         else:
@@ -200,7 +232,7 @@ class Fleet:
             self.apply_event(did, change)
 
     def accepted_until(self, did, aid, day):
-        periods = self.acceptances.get((did, aid), ())
+        periods = self.acceptances.get(did, {}).get(aid, ())
         return max((end for start, end in periods if start <= day <= end), default=None)
 
     def exposure_terms(self, did, aid, opened, day, known):
@@ -255,16 +287,45 @@ class Fleet:
         day, known = self.read_view(query or {})
         if self.cached_summary and self.cached_summary[0] == (day, known):
             return self.cached_summary[1]
+        # One bit per advisory. Group by fix interval and by each binary
+        # digit of severity so sums need only a handful of population counts
+        # per deployment, even when every advisory is open everywhere.
+        deadlines = defaultdict(int)
+        severity_bits = [0] * 7
+        flagged = 0
+        for aid, bit in self.bits.items():
+            adv = self.revision(aid, (day, self.sequence))
+            if not adv or adv["withdrawn_day"] is not None:
+                continue
+            severity = adv["severity"]
+            deadlines[domain.fix_by(0, severity)] |= bit
+            for i in range(severity.bit_length()):
+                if severity & (1 << i):
+                    severity_bits[i] |= bit
+            if aid in self.reported and self.reported[aid] <= known and self.advisories[aid]["exploited_day"] <= day:
+                flagged |= bit
+
+        def severity_sum(mask):
+            return sum((mask & group).bit_count() << i for i, group in enumerate(severity_bits))
+
         count = overdue = exploited = risk = 0
         for did in self.deployments:
             dep, _, opened = self.at(did, day, known)
             count += len(opened)
-            for aid, start in opened.items():
-                severity, due, flagged, until = self.exposure_terms(did, aid, start, day, known)
-                exploited += flagged is not None and flagged <= day
-                if until is None:
-                    overdue += day > due
-                    risk += domain.weight(dep["criticality"], severity, flagged, due, day)
+            active = opened.masks[-1]
+            exploited += (active & flagged).bit_count()
+            for aid in self.acceptances.get(did, ()):
+                if self.accepted_until(did, aid, day) is not None:
+                    active &= ~self.bits[aid]
+            late = 0
+            for delay, group in deadlines.items():
+                late |= opened.before(day - delay) & group
+            late &= active
+            overdue += late.bit_count()
+            # §11: exploited multiplies by ten and overdue by five.
+            base = severity_sum(active) + 9 * severity_sum(active & flagged)
+            penalty = severity_sum(late) + 9 * severity_sum(late & flagged)
+            risk += dep["criticality"] * (base + 4 * penalty)
         result = {"day": day, "open_exposures": count, "overdue": overdue,
                   "exploited_open": exploited, "risk": risk}
         self.cached_summary = (day, known), result
@@ -330,6 +391,7 @@ class Fleet:
         aid, pkg, day = body["advisory_id"], package_id(body), body["day"]
         if aid in self.advisories:
             conflict("already_exists")
+        self.bits[aid] = 1 << len(self.bits)
         self.by_package[pkg].append(aid)
         self.publish_revision(aid, day, {
             "ecosystem": pkg[0], "package": pkg[1], "ranges": body["ranges"], "severity": body["severity"],
@@ -379,7 +441,7 @@ class Fleet:
         self.check_deployment(did, caller)
         if aid not in self.open[did]:
             conflict("not_exposed")
-        self.acceptances[did, aid].append((body["day"], body["until"]))
+        self.acceptances[did][aid].append((body["day"], body["until"]))
         return 201, {"acceptance": {"deployment_id": did, "advisory_id": aid,
                                     "from": body["day"], "until": body["until"]}}
 
