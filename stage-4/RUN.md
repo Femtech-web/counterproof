@@ -1,9 +1,9 @@
-# Exposure, Stage 3
+# Exposure, Stage 4
 
 From this directory, build and start with Docker.
 
 ```sh
-docker build -t exposure-s3 . && docker run --name exposure-s3 -e PORT=8080 -p 8080:8080 exposure-s3
+docker build -t exposure-s4 . && docker run --name exposure-s4 -e PORT=8080 -p 8080:8080 exposure-s4
 ```
 
 Check readiness with `curl http://localhost:8080/health`. Initialize the fleet with
@@ -11,7 +11,7 @@ Check readiness with `curl http://localhost:8080/health`. Initialize the fleet w
 and SQLite from the standard library. It makes no outbound requests.
 
 The container keeps its journal at `/srv/exposure/exposure.sqlite` by default.
-Use `docker restart exposure-s3` to restart with the same disk. To keep the
+Use `docker restart exposure-s4` to restart with the same disk. To keep the
 journal when replacing a container, add `-v exposure-data:/data -e EXPOSURE_DB=/data/exposure.sqlite`
 to the run options before the image name.
 
@@ -40,5 +40,22 @@ combined upgrades on each deployment.
 Use `?as_of=7` on `GET /deployments/{id}`, `GET /exposures` or `GET /summary`
 to read the end of day 7. The day must be between zero and the latest accepted
 day, inclusive. After a Stage 2 import, the earliest available day is the
-latest accepted day in that export. Restart and Stage 3 export/import preserve
+latest accepted day in that export. Restart and Stage 4 export/import preserve
 this boundary and the history accumulated since then.
+
+Stage 4 accepts Stage 3 exports too. It preserves dependencies, completed
+responses and any earlier Stage 2 history boundary. The highest accepted
+day in a Stage 3 export is the lower bound for new scans and for `known`.
+
+Scans may arrive up to 14 days late. A late scan revises the deployment's
+timeline without moving the clock back. Use `?as_of=7&known=10` on exposures
+or summary to see day 7 using only information available through day 10.
+Omit `known` to include subsequent corrections and backdated exploit flags.
+
+The feed can POST to `/advisories/{id}/amendments` or
+`/advisories/{id}/withdrawal` and can include `since` in an exploit flag.
+Teams and operations can POST to `/acceptances` with `deployment_id`,
+`advisory_id`, `day` and `until`. Through that inclusive end day the exposure
+remains visible but carries zero risk and is excluded from planning targets.
+As with other writes, include an Idempotency-Key. Only a scan changes the
+installed packages, even if a planned upgrade fails.

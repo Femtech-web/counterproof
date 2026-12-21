@@ -110,7 +110,14 @@ def reset(body):
         ids.add(dep["deployment_id"])
 
 
-def mutation(action, body, *, legacy=False):
+def advisory_ranges(ranges, ecosystem):
+    require(isinstance(ranges, list) and 1 <= len(ranges) <= 10)
+    for interval in ranges:
+        fields(interval, ("introduced", "fixed"))
+        require(domain.valid_range(ecosystem, interval))
+
+
+def mutation(action, body, *, legacy=False, ecosystem=None):
     require(isinstance(body, dict))
     integer(body.get("day"), 0)
     optional = () if legacy else ("ecosystem",)
@@ -148,12 +155,25 @@ def mutation(action, body, *, legacy=False):
         package(body)
         integer(body["severity"], 0, 100)
         integer(body["likelihood"], 0, 1000)
-        require(isinstance(body["ranges"], list) and 1 <= len(body["ranges"]) <= 10)
-        for interval in body["ranges"]:
-            fields(interval, ("introduced", "fixed"))
-            require(domain.valid_range(body.get("ecosystem", "plain"), interval))
-    elif action == "exploited":
+        advisory_ranges(body["ranges"], body.get("ecosystem", "plain"))
+    elif action == "amendments":
+        fields(body, ("day",), ("ranges", "severity"))
+        require(len(body) > 1)
+        if "severity" in body:
+            integer(body["severity"], 0, 100)
+        if "ranges" in body:
+            advisory_ranges(body["ranges"], ecosystem)
+    elif action == "withdrawal":
         fields(body, ("day",))
+    elif action == "exploited":
+        fields(body, ("day",), ("since",))
+        if "since" in body:
+            integer(body["since"], 0, body["day"])
+    elif action == "acceptances":
+        fields(body, ("day", "deployment_id", "advisory_id", "until"))
+        identifier(body["deployment_id"])
+        identifier(body["advisory_id"])
+        integer(body["until"], body["day"])
     elif action == "scans":
         fields(body, ("day", "packages"))
         require(isinstance(body["packages"], list))
