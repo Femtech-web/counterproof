@@ -1,6 +1,7 @@
 """The current fleet, rebuilt from the journal after a restart."""
 from bisect import bisect_right
 from collections import defaultdict
+from dataclasses import dataclass
 import re
 
 import domain
@@ -9,6 +10,14 @@ from validation import ECOSYSTEMS, Error, ID, package_id, require
 
 def conflict(code):
     raise Error(409, code)
+
+
+@dataclass
+class SummaryDelta:
+    count: int = 0
+    overdue: int = 0
+    exploited: int = 0
+    risk: int = 0
 
 
 class Fleet:
@@ -37,7 +46,9 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.open = {did: {} for did in self.deployments}
+        self.summary_changes = defaultdict(SummaryDelta)
         self.history_floor = 0
+        self.opened_by_ecosystem = {}
         self.history = {did: [] for did in self.deployments}
         for did in self.deployments:
             self.snapshot(did, 0)
@@ -58,7 +69,14 @@ class Fleet:
         timeline = self.history[did]
         if timeline and timeline[-1][0] == day:
             timeline.pop()
-        opened = {aid: entry["opened_day"] for aid, entry in self.open[did].items()}
+        # Changing a scanned version alone changes neither the opening
+        # dates nor the ecosystem index. Reuse it until membership changes.
+        opened = self.opened_by_ecosystem.get(did)
+        if opened is None:
+            opened = {}
+            for aid, entry in self.open[did].items():
+                opened.setdefault(entry["ecosystem"], {})[aid] = entry["opened_day"]
+            self.opened_by_ecosystem[did] = opened
         timeline.append((day, self.deployments[did].copy(), self.scans.get(did), opened))
 
     def at(self, did, day):
@@ -115,7 +133,9 @@ class Fleet:
         adv = self.advisories[aid]
         current = self.open[did]
         if version is None or not domain.in_ranges(adv["ecosystem"], version, adv["ranges"]):
-            current.pop(aid, None)
+            if aid in current:
+                self.account(current.pop(aid), day, -1)
+                self.opened_by_ecosystem.pop(did, None)
         elif aid in current:
             current[aid]["version"] = version
         else:
@@ -124,6 +144,8 @@ class Fleet:
                 "ecosystem": adv["ecosystem"], "package": adv["package"],
                 "version": version, "opened_day": day, "fix_by": domain.fix_by(day, adv["severity"])
             }
+            self.account(current[aid], day, 1)
+            self.opened_by_ecosystem.pop(did, None)
 
     def exposures(self, caller, query):
         target = query.get("deployment_id")
@@ -145,15 +167,17 @@ class Fleet:
         for did in ([target] if target is not None else sorted(self.open)):
             if did < start[0] or (caller.startswith("team:") and caller != "team:" + self.teams[did]):
                 continue
-            dep, _, opened = self.at(did, day)
+            dep, _, groups = self.at(did, day)
+            if eco is not None:
+                opened = groups.get(eco, {})
+            else:
+                opened = {aid: since for group in groups.values() for aid, since in group.items()}
             via = None
             for aid in sorted(opened):
                 if (did, aid) <= start:
                     continue
                 adv = self.advisories[aid]
                 pkg = package_id(adv)
-                if eco is not None and pkg[0] != eco:
-                    continue
                 if len(results) == limit:
                     return {"exposures": results, "has_more": True}
                 if via is None:
@@ -167,20 +191,38 @@ class Fleet:
                                 "exploited": flagged is not None and flagged <= day})
         return {"exposures": results, "has_more": False}
 
+    def account(self, entry, day, sign):
+        """Add or remove an exposure's contribution from this day onward.
+
+        Before a weight change, remove the old contribution, including its
+        future overdue step. Then schedule the replacement with the new weight.
+        """
+        adv = self.advisories[entry["advisory_id"]]
+        criticality = self.deployments[entry["deployment_id"]]["criticality"]
+        due = entry["fix_by"]
+        flagged = adv["exploited_day"]
+        amount = sign * domain.weight(criticality, adv["severity"], flagged, due, day)
+        delta = self.summary_changes[day]
+        delta.count += sign
+        delta.exploited += sign * (flagged is not None and flagged <= day)
+        delta.risk += amount
+        if day > due:
+            delta.overdue += sign
+        else:
+            later = self.summary_changes[due + 1]
+            later.overdue += sign
+            later.risk += 4 * amount
+
     def summary(self, query=None):
         day = self.read_day(query or {})
         if self.cached_summary is None or self.cached_summary["day"] != day:
             count = overdue = exploited = risk = 0
-            for did in self.deployments:
-                dep, _, opened = self.at(did, day)
-                count += len(opened)
-                for aid, since in opened.items():
-                    adv = self.advisories[aid]
-                    due = domain.fix_by(since, adv["severity"])
-                    flagged = adv["exploited_day"]
-                    overdue += day > due
-                    exploited += flagged is not None and flagged <= day
-                    risk += domain.weight(dep["criticality"], adv["severity"], flagged, due, day)
+            for when, delta in self.summary_changes.items():
+                if when <= day:
+                    count += delta.count
+                    overdue += delta.overdue
+                    exploited += delta.exploited
+                    risk += delta.risk
             self.cached_summary = {"day": day, "open_exposures": count, "overdue": overdue,
                                    "exploited_open": exploited, "risk": risk}
         return self.cached_summary
@@ -257,7 +299,12 @@ class Fleet:
         adv = self.advisories[aid]
         if adv["exploited_day"] is not None:
             conflict("already_exploited")
+        affected = [entries[aid] for entries in self.open.values() if aid in entries]
+        for entry in affected:
+            self.account(entry, body["day"], -1)
         adv["exploited_day"] = body["day"]
+        for entry in affected:
+            self.account(entry, body["day"], 1)
         return 200, self.advisory(aid)
 
     def post_scans(self, did, body):
@@ -275,9 +322,14 @@ class Fleet:
         return 200, self.deployment(did)
 
     def post_changes(self, did, body):
-        for field in ("criticality", "windows"):
-            if field in body:
-                self.deployments[did][field] = body[field]
+        if "criticality" in body:
+            for entry in self.open[did].values():
+                self.account(entry, body["day"], -1)
+            self.deployments[did]["criticality"] = body["criticality"]
+            for entry in self.open[did].values():
+                self.account(entry, body["day"], 1)
+        if "windows" in body:
+            self.deployments[did]["windows"] = body["windows"]
         self.snapshot(did, body["day"])
         return 200, self.deployment(did)
 
