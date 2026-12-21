@@ -1,4 +1,5 @@
 """The current fleet, rebuilt from the journal after a restart."""
+from bisect import bisect_right
 from collections import defaultdict
 import re
 
@@ -36,6 +37,10 @@ class Fleet:
         self.advisories = {}
         self.by_package = defaultdict(list)
         self.open = {did: {} for did in self.deployments}
+        self.history_floor = 0
+        self.history = {did: [] for did in self.deployments}
+        for did in self.deployments:
+            self.snapshot(did, 0)
         self.planned = set()
         self.cached_summary = None
 
@@ -47,12 +52,60 @@ class Fleet:
         if aid not in self.advisories:
             raise Error(404, "not_found")
 
-    def deployment(self, did):
-        dep = self.deployments[did]
+    def snapshot(self, did, day):
+        # Scans replace package maps and changes replace windows. Share both
+        # across snapshots and keep only opening days from mutable exposures.
+        timeline = self.history[did]
+        if timeline and timeline[-1][0] == day:
+            timeline.pop()
+        opened = {aid: entry["opened_day"] for aid, entry in self.open[did].items()}
+        timeline.append((day, self.deployments[did].copy(), self.scans.get(did), opened))
+
+    def at(self, did, day):
+        timeline = self.history[did]
+        index = bisect_right(timeline, day, key=lambda row: row[0]) - 1
+        return timeline[index][1:]
+
+    def read_day(self, query):
+        if "as_of" not in query:
+            return self.day
+        value = query["as_of"]
+        require(re.fullmatch("[0-9]+", value))
+        digits = value.lstrip("0") or "0"
+        require(len(digits) <= len(str(self.day)))
+        day = int(digits)
+        require(self.history_floor <= day <= self.day)
+        return day
+
+    def deployment(self, did, query=None):
+        if query is None:
+            dep, scanned = self.deployments[did], self.scans.get(did)
+        else:
+            dep, scanned, _ = self.at(did, self.read_day(query))
         packages = [{"ecosystem": eco, "package": p, "version": v}
                     for (eco, p), v in sorted(dep["packages"].items())]
         return {"deployment": {**dep, "deployment_id": did, "team_id": self.teams[did],
-                               "last_scan_day": self.scans.get(did), "packages": packages}}
+                               "last_scan_day": scanned, "packages": packages}}
+
+    def roots(self, packages):
+        """Reachability follows declared edges even when a range is broken."""
+        edges = {}
+        top = set(packages)
+        for pkg, version in packages.items():
+            requirements = self.requires[pkg][domain.version_key(pkg[0], version)]
+            edges[pkg] = {(pkg[0], r["package"]) for r in requirements} & packages.keys()
+            top.difference_update(edges[pkg])
+        via = {pkg: [] for pkg in packages}
+        for root in sorted(top):
+            visited = set()
+            stack = [root]
+            while stack:
+                pkg = stack.pop()
+                if pkg not in visited:
+                    visited.add(pkg)
+                    via[pkg].append(root[1])
+                    stack.extend(edges[pkg])
+        return via
 
     def advisory(self, aid):
         return {"advisory": {"advisory_id": aid, **self.advisories[aid]}}
@@ -87,35 +140,48 @@ class Fleet:
         if "after" in query:
             start = tuple(query["after"].split("/"))
             require(len(start) == 2 and all(ID.fullmatch(part) for part in start))
+        day = self.read_day(query)
         results = []
         for did in ([target] if target is not None else sorted(self.open)):
             if did < start[0] or (caller.startswith("team:") and caller != "team:" + self.teams[did]):
                 continue
-            for aid in sorted(self.open[did]):
+            dep, _, opened = self.at(did, day)
+            via = None
+            for aid in sorted(opened):
                 if (did, aid) <= start:
                     continue
-                entry = self.open[did][aid]
-                if eco is not None and entry["ecosystem"] != eco:
+                adv = self.advisories[aid]
+                pkg = package_id(adv)
+                if eco is not None and pkg[0] != eco:
                     continue
                 if len(results) == limit:
                     return {"exposures": results, "has_more": True}
-                results.append({**entry, "overdue": self.day > entry["fix_by"],
-                                "exploited": self.advisories[aid]["exploited_day"] is not None})
+                if via is None:
+                    via = self.roots(dep["packages"])
+                due = domain.fix_by(opened[aid], adv["severity"])
+                flagged = adv["exploited_day"]
+                results.append({"deployment_id": did, "advisory_id": aid,
+                                "ecosystem": pkg[0], "package": pkg[1],
+                                "version": dep["packages"][pkg], "via": via[pkg],
+                                "opened_day": opened[aid], "fix_by": due, "overdue": day > due,
+                                "exploited": flagged is not None and flagged <= day})
         return {"exposures": results, "has_more": False}
 
-    def summary(self):
-        if self.cached_summary is None:
+    def summary(self, query=None):
+        day = self.read_day(query or {})
+        if self.cached_summary is None or self.cached_summary["day"] != day:
             count = overdue = exploited = risk = 0
-            for did, entries in self.open.items():
-                criticality = self.deployments[did]["criticality"]
-                count += len(entries)
-                for aid, entry in entries.items():
+            for did in self.deployments:
+                dep, _, opened = self.at(did, day)
+                count += len(opened)
+                for aid, since in opened.items():
                     adv = self.advisories[aid]
-                    overdue += self.day > entry["fix_by"]
-                    exploited += adv["exploited_day"] is not None
-                    risk += domain.weight(criticality, adv["severity"], adv["exploited_day"],
-                                          entry["fix_by"], self.day)
-            self.cached_summary = {"day": self.day, "open_exposures": count, "overdue": overdue,
+                    due = domain.fix_by(since, adv["severity"])
+                    flagged = adv["exploited_day"]
+                    overdue += day > due
+                    exploited += flagged is not None and flagged <= day
+                    risk += domain.weight(dep["criticality"], adv["severity"], flagged, due, day)
+            self.cached_summary = {"day": day, "open_exposures": count, "overdue": overdue,
                                    "exploited_open": exploited, "risk": risk}
         return self.cached_summary
 
@@ -183,6 +249,8 @@ class Fleet:
         for did, dep in self.deployments.items():
             if pkg in dep["packages"]:
                 self.reconcile(did, aid, dep["packages"][pkg], day)
+                if aid in self.open[did]:
+                    self.snapshot(did, day)
         return 201, self.advisory(aid)
 
     def post_exploited(self, aid, body):
@@ -203,12 +271,14 @@ class Fleet:
                     self.reconcile(did, aid, packages.get(pkg), body["day"])
         self.deployments[did]["packages"] = packages
         self.scans[did] = body["day"]
+        self.snapshot(did, body["day"])
         return 200, self.deployment(did)
 
     def post_changes(self, did, body):
         for field in ("criticality", "windows"):
             if field in body:
                 self.deployments[did][field] = body[field]
+        self.snapshot(did, body["day"])
         return 200, self.deployment(did)
 
     def plan_inputs(self, day):

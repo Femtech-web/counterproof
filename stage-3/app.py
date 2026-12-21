@@ -68,6 +68,12 @@ class Handler(BaseHTTPRequestHandler):
             raise v.Error(401, "unauthenticated")
         return caller
 
+    @staticmethod
+    def query(url):
+        params = parse_qs(url.query, keep_blank_values=True)
+        v.require(all(len(values) == 1 for values in params.values()))
+        return {k: vs[0] for k, vs in params.items()}
+
     def dispatch(self, raw):
         url = urlsplit(self.path)
         path = unquote(url.path)
@@ -87,17 +93,15 @@ class Handler(BaseHTTPRequestHandler):
                 if caller != "ops" and not caller.startswith("team:"):
                     raise v.Error(403, "forbidden")
                 if path == "/exposures":
-                    params = parse_qs(url.query, keep_blank_values=True)
-                    v.require(all(len(values) == 1 for values in params.values()))
-                    result = fleet.exposures(caller, {k: vs[0] for k, vs in params.items()})
+                    result = fleet.exposures(caller, self.query(url))
                 else:
                     fleet.check_deployment(parts[2], caller)
-                    result = fleet.deployment(parts[2])
+                    result = fleet.deployment(parts[2], self.query(url))
             elif path == "/summary" or (len(parts) == 3 and parts[1] == "advisories"):
                 if caller != "ops":
                     raise v.Error(403, "forbidden")
                 if path == "/summary":
-                    result = fleet.summary()
+                    result = fleet.summary(self.query(url))
                 else:
                     fleet.check_advisory(parts[2])
                     result = fleet.advisory(parts[2])
