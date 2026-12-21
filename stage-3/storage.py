@@ -22,7 +22,8 @@ WRITERS = {
     "yanks": "feed", "freezes": "ops"
 }
 LEGACY_FORMAT = "exposure-journal-1"
-FORMAT = "exposure-journal-2"
+PREVIOUS_FORMAT = "exposure-journal-2"
+FORMAT = "exposure-journal-3"
 
 
 def can_write(action, caller):
@@ -57,11 +58,13 @@ def legacy_view(record):
     return record
 
 
-def execute(fleet, action, target, body, *, legacy=False):
+def execute(fleet, action, target, body, *, legacy=False, previous=False):
     try:
         status, result = fleet.apply(action, target, body)
     except v.Error as exc:
         status, result = exc.response()
+    if (legacy or previous) and "release" in result:
+        del result["release"]["requires"]
     return status, v.encode(legacy_view(result) if legacy else result)
 
 
@@ -76,40 +79,13 @@ def restore_plan(fleet, body, result, *, legacy):
     v.require(plan["day"] == day and plan["slots"] == slots)
     upgrades = plan["upgrades"]
     v.require(isinstance(upgrades, list))
-    chosen, used = set(), set()
     fields = ("deployment_id", "package", "version")
     if not legacy:
         fields += ("ecosystem",)
     for entry in upgrades:
         v.fields(entry, fields)
-        did, pkg, version = entry["deployment_id"], v.package_id(entry), entry["version"]
-        dep = fleet.deployments.get(did)
-        v.require(dep and day % 7 in dep["windows"] and pkg in dep["packages"])
-        v.require(not fleet.frozen(did, day) and (did, pkg) not in chosen)
-        key = domain.version_key(pkg[0], version)
-        v.require(key is not None and fleet.releases[pkg].get(key) == version)
-        v.require((pkg, key) not in fleet.yanked)
-        v.require(key > domain.version_key(pkg[0], dep["packages"][pkg]))
-        chosen.add((did, pkg))
-        used.add((pkg, key, did if pkg[0] == "plain" else None))
-    v.require(len(used) <= slots)
-    if len(used) < slots:
-        # A spare slot is legal only if no other eligible upgrade could fix
-        # an open advisory. Deployments often share a package and version.
-        checked = set()
-        for did, entries in fleet.open.items():
-            if day % 7 not in fleet.deployments[did]["windows"] or fleet.frozen(did, day):
-                continue
-            for aid, entry in entries.items():
-                pkg, current = v.package_id(entry), entry["version"]
-                if (did, pkg) in chosen or (aid, current) in checked:
-                    continue
-                checked.add((aid, current))
-                ranges = fleet.advisories[aid]["ranges"]
-                running = domain.version_key(pkg[0], current)
-                for key, version in fleet.releases[pkg].items():
-                    if key > running and (pkg, key) not in fleet.yanked:
-                        v.require(domain.in_ranges(pkg[0], version, ranges))
+    v.require(domain.plan_valid(day, slots, *fleet.plan_inputs(day), upgrades,
+                                requires=fleet.requires))
     fleet.planned.add(day)
     fleet.day = day
     fleet.cached_summary = None
@@ -128,12 +104,21 @@ class Store:
         # A disk retained from the original service has only Stage 1 replies.
         if "legacy" not in {row[1] for row in self.db.execute("PRAGMA table_info(events)")}:
             self.db.execute("ALTER TABLE events ADD COLUMN legacy INTEGER NOT NULL DEFAULT 1")
+        # Mark the Stage 2 prefix separately from Stage 1's response shape.
+        # The prefix includes refusals, but only accepted days set the floor.
+        self.db.execute("CREATE TABLE IF NOT EXISTS migration (prefix INTEGER NOT NULL)")
+        with self.db:
+            if not self.db.execute("SELECT 1 FROM migration").fetchone():
+                self.db.execute("INSERT INTO migration SELECT count(*) FROM events WHERE caller IS NOT NULL")
         self.recover()
 
     def recover(self):
         self.fleet = Fleet()
-        for caller, request, status in self.db.execute(
-                "SELECT caller, request, status FROM events WHERE status < 300 ORDER BY seq"):
+        self.prefix = self.db.execute("SELECT prefix FROM migration").fetchone()[0]
+        for index, (caller, request, status) in enumerate(self.db.execute(
+                "SELECT caller, request, status FROM events ORDER BY seq")):
+            if status >= 300:
+                continue
             if caller is None:
                 self.fleet = Fleet(json.loads(request))
                 continue
@@ -145,17 +130,22 @@ class Store:
             else:
                 self.fleet.apply(action, caller if action == "freezes" else target, body)
 
-    def replace(self, initial, events=(), *, legacy_document=False):
+            if index <= self.prefix:
+                self.fleet.history_floor = self.fleet.day
+
+    def replace(self, initial, events=(), *, legacy_document=False, prefix=0):
         """Build and validate in isolation. Roll back even a late import error."""
         if initial is not None:
             v.reset(initial)
         candidate = Fleet(initial)
         with self.db:
             self.db.execute("DELETE FROM events")
+            self.db.execute("UPDATE migration SET prefix = ?", (prefix,))
             if initial is not None:
                 self.insert(None, None, v.encode(initial), 204, b"")
             modern_seen = False
-            for row in events:
+            for index, row in enumerate(events, 1):
+                previous = index <= prefix
                 v.require(isinstance(row, list) and len(row) in (5, 6))
                 legacy = len(row) == 5
                 # Legacy requests form a prefix, followed by Stage 2 writes
@@ -172,13 +162,18 @@ class Store:
                 if action == "freezes":
                     target = caller
                 v.mutation(action, body, legacy=legacy)
+                v.require(not previous or "requires" not in body)
                 v.require(type(status) is int)
                 response = v.encode(result)
                 if action == "plans" and status == 201:
                     restore_plan(candidate, body, result, legacy=legacy)
                 else:
-                    v.require((status, response) == execute(candidate, action, target, body, legacy=legacy))
+                    expected = execute(candidate, action, target, body, legacy=legacy, previous=previous)
+                    v.require((status, response) == expected)
+                if previous:
+                    candidate.history_floor = candidate.day
                 self.insert(caller, key, v.encode([path, body]), status, response, legacy)
+        self.prefix = prefix
         self.fleet = candidate
 
     def insert(self, caller, key, request, status, response, legacy=False):
@@ -209,11 +204,11 @@ class Store:
 
     def export(self):
         # The embedded rows are JSON, never executable/database input.
-        lines = [b"[2,null]"]
+        lines = [v.encode([3, self.prefix, None])]
         for caller, key, request, status, response, legacy in self.db.execute(
                 "SELECT caller, request_key, request, status, response, legacy FROM events ORDER BY seq"):
             if key is None:
-                lines[0] = b"[2," + request + b"]"
+                lines[0] = b"[3," + str(self.prefix).encode() + b"," + request + b"]"
             else:
                 prefix = b"" if legacy else v.encode(caller) + b","
                 lines.append(b"[" + prefix + v.encode(key) + b"," + request[1:-1] + b"," +
@@ -224,7 +219,7 @@ class Store:
 
     def restore(self, document):
         v.fields(document, ("format", "data", "sha256"))
-        v.require(document["format"] in (LEGACY_FORMAT, FORMAT) and isinstance(document["data"], str))
+        v.require(document["format"] in (LEGACY_FORMAT, PREVIOUS_FORMAT, FORMAT) and isinstance(document["data"], str))
         try:
             packed = base64.b64decode(document["data"], validate=True)
             v.require(hashlib.sha256(packed).hexdigest() == document["sha256"])
@@ -232,14 +227,21 @@ class Store:
             # Bound memory use when reading untrusted compressed input.
             raw = stream.decompress(packed, 512 * 1024 * 1024)
             v.require(stream.eof and not stream.unused_data)
-            lines = iter(raw.split(b"\n"))
-            initial = v.decode(next(lines))
+            lines = raw.split(b"\n")
+            count = len(lines) - 1
+            rows = iter(lines)
+            initial = v.decode(next(rows))
             legacy = document["format"] == LEGACY_FORMAT
+            prefix = 0
             if not legacy:
-                v.require(isinstance(initial, list) and len(initial) == 2)
-                version, initial = initial
-                v.require(type(version) is int and version == 2)
-            self.replace(initial, (v.decode(row) for row in lines), legacy_document=legacy)
+                previous = document["format"] == PREVIOUS_FORMAT
+                version = 2 if previous else 3
+                v.require(isinstance(initial, list) and len(initial) == version)
+                v.require(type(initial[0]) is int and initial[0] == version)
+                prefix = count if previous else initial[1]
+                v.integer(prefix, 0, count)
+                initial = initial[-1]
+            self.replace(initial, (v.decode(row) for row in rows), legacy_document=legacy, prefix=prefix)
         except (v.Error, ValueError, TypeError, KeyError, RecursionError, binascii.Error,
                 sqlite3.IntegrityError, zlib.error):
             raise v.Error(422, "validation_failed") from None
