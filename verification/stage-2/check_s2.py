@@ -218,6 +218,7 @@ def order():
                 n += 1
                 check(exposed(eco, pkg, a, b, n), f"{eco}: {a} should be older than {b}")
                 # b is not older than a: range fixed=a does not contain b
+                n += 1
                 aid = f"O{n}"
                 err(adv(aid, eco, pkg, [R(None, a)]), 201)
                 err(scan("d1", 0, [(eco, pkg, b)]), 200)
