@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/mac/band-factory",
+  "sessions": 4,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 366,
+      "cache_write": 850680,
+      "cache_read": 19654340,
+      "output": 138077,
+      "first": "2026-12-21T14:47:49.794Z",
+      "last": "2026-12-21T15:26:57.491Z",
+      "sessions": 2
+    },
+    "gpt-6.3-astra": {
+      "input": 300605,
+      "cache_write": 0,
+      "cache_read": 23091642,
+      "output": 73166,
+      "first": "2026-12-21T14:49:00.245Z",
+      "last": "2026-12-21T15:24:17.735Z",
+      "sessions": 2
+    }
+  }
+}
