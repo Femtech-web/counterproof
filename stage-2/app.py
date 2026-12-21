@@ -1,11 +1,12 @@
 """HTTP boundary for Exposure. One serialized state transition per request."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+from pathlib import Path
 import sys
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from storage import Store, WRITERS, check_target, write_route
+from storage import Store, can_write, check_target, write_route
 import validation as v
 
 
@@ -14,6 +15,7 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address, filename):
         self.store = Store(filename)
+        self.dashboard = Path(__file__).with_name("dashboard.html").read_bytes()
         self.lock = threading.Lock()
         super().__init__(address, Handler)
 
@@ -74,6 +76,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if path == "/health":
                 return 200, v.encode({"status": "ok"})
+            if path == "/dashboard":
+                self.content_type = "text/html; charset=utf-8"
+                return 200, self.server.dashboard
             if path == "/_test/export":
                 return 200, v.encode(store.export())
             caller = self.authenticate(fleet)
@@ -111,13 +116,14 @@ class Handler(BaseHTTPRequestHandler):
 
         caller = self.authenticate(fleet)
         action, target = write_route(path)
-        if caller != WRITERS[action]:
+        if not can_write(action, caller):
             raise v.Error(403, "forbidden")
         check_target(fleet, action, target)
         keys = self.headers.get_all("Idempotency-Key", [])
-        return store.post(path, action, target, keys[0] if len(keys) == 1 else None, v.decode(raw))
+        return store.post(path, action, target, keys[0] if len(keys) == 1 else None, v.decode(raw), caller)
 
     def respond(self):
+        self.content_type = "application/json"
         # Read socket data outside the lock. Decode and validate after access checks.
         try:
             raw = self.read_body()
@@ -132,7 +138,7 @@ class Handler(BaseHTTPRequestHandler):
             response = v.encode(body)
         self.send_response(status)
         if status != 204:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", self.content_type)
             self.send_header("Content-Length", str(len(response)))
         self.end_headers()
         if response:

@@ -18,14 +18,19 @@ import validation as v
 
 WRITERS = {
     "releases": "feed", "advisories": "feed", "exploited": "feed",
-    "scans": "scanner", "changes": "ops", "plans": "ops", "tokens": "ops"
+    "scans": "scanner", "changes": "ops", "plans": "ops", "tokens": "ops",
+    "yanks": "feed", "freezes": "ops"
 }
 FORMAT = "exposure-journal-1"
 
 
+def can_write(action, caller):
+    return caller == WRITERS[action] or (action == "freezes" and caller.startswith("team:"))
+
+
 def write_route(path):
     parts = path.split("/")
-    if len(parts) == 2 and parts[1] in ("releases", "advisories", "plans", "tokens"):
+    if len(parts) == 2 and parts[1] in ("releases", "advisories", "plans", "tokens", "yanks", "freezes"):
         return parts[1], None
     if len(parts) == 4:
         if parts[1] == "deployments" and parts[3] in ("changes", "scans"):
@@ -116,7 +121,7 @@ class Store:
                 self.fleet.planned.add(body["day"])
                 self.fleet.day = body["day"]
             else:
-                self.fleet.apply(action, target, body)
+                self.fleet.apply(action, caller if action == "freezes" else target, body)
 
     def replace(self, initial, events=()):
         """Build and validate in isolation. Roll back even a late import error."""
@@ -146,10 +151,11 @@ class Store:
         self.db.execute("""INSERT INTO events (caller, request_key, request, status, response)
                            VALUES (?,?,?,?,?)""", (caller, key, request, status, response))
 
-    def post(self, path, action, target, key, body):
+    def post(self, path, action, target, key, body, caller):
         v.mutation(action, body)
         v.require(isinstance(key, str) and 1 <= len(key) <= 200)
-        caller = WRITERS[action]
+        if action == "freezes":
+            target = caller
         request = v.encode([path, body])
         previous = self.db.execute("""SELECT request, status, response FROM events
                                       WHERE caller = ? AND request_key = ?""", (caller, key)).fetchone()
