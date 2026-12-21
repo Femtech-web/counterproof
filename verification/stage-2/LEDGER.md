@@ -61,3 +61,7 @@ Fresh worktree `/Users/mac/band-factory/band-work/verify/1da8758`. Image built f
 Interpretation note: §14 "oldest closing version" describes the starting policy only ("a starting point, not a requirement"); the service may pick any closing released version. T20 measures the loss against that policy.
 
 Later stage-2 change: b5fd903 (S2-S3) changes only `stage-2/bench/compare.py`, which the Dockerfile does not COPY. Rows stay pinned to 1da8758 until re-checked at the integrated SHA.
+
+## Re-check at integrated 0f10ae1e210b9f2d4dd01ad847ee2059a1cfc7ad (21:50 WAT)
+
+`git diff 1da8758 0f10ae1 -- stage-1 stage-2` = only `stage-2/bench/compare.py`. Fresh worktree `verify/0f10ae1`: `docker build` of `stage-2/` gives image `sha256:af9f07efb26b…`, identical to the 1da8758 image my own checks ran against, so the service is byte-identical. Official harness `--mode isolated --out checks/s2-verifier-02` (band lock): exit 0, stage 1 8/8, stage 2 12/12, claimed_stage 2, revision 0f10ae1. All rows above hold for the stage-2 service at 0f10ae1e210b9f2d4dd01ad847ee2059a1cfc7ad.
