@@ -1,11 +1,4 @@
-"""Exposure domain logic (stage 1). OWNER: Specialist. Pure functions, stdlib only, no I/O.
-
-Interface contract fixed by the Coordinator in S1-C0. app.py (Builder) imports these;
-do not change a signature without agreeing it with the Builder in the room.
-
-Versions are passed around as their canonical strings ("1.2.0"); ranges are
-{"introduced": str|None, "fixed": str|None}.
-"""
+"""Exposure domain logic. Keep original version text for responses and compare by key."""
 from __future__ import annotations
 
 import re
@@ -18,42 +11,86 @@ from operator import xor
 
 _COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
 _VERSION = re.compile(rf"{_COMPONENT}\.{_COMPONENT}\.{_COMPONENT}")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+_IDS = r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
+_WREN = re.compile(rf"({_VERSION.pattern})(?:-({_IDS}))?(?:\+{_IDS})?")
+_HERON = re.compile(rf"(?:({_COMPONENT})!)?({_COMPONENT}(?:\.{_COMPONENT}){{0,4}})"
+                    rf"(?:(a|b|rc|\.post|\.dev)({_COMPONENT}))?")
+_SUFFIX = (".dev", "a", "b", "rc", None, ".post")
+_CRANE = re.compile(rf"(?:({_COMPONENT}):)?([0-9][A-Za-z0-9.+~]*)(?:-([A-Za-z0-9.+~]+))?")
+_RANK = {"~": -1, ".": 123, "+": 124}
+
+
+def _crane_key(part):
+    # A zero terminator places a run's end between ~ and letters, including
+    # when the other part has already ended. Missing numeric runs count as 0.
+    result = []
+    for chars, digits in re.findall(r"([^0-9]*)([0-9]*)", part):
+        order = tuple(_RANK.get(c, ord(c)) for c in chars) + (0,)
+        result.append((order, int(digits or "0")))
+    return tuple(result)
 
 
 @lru_cache(maxsize=32768)
-def _numbers(text: str) -> tuple[int, int, int] | None:
-    if not _VERSION.fullmatch(text):
+def _numbers(text, ecosystem):
+    if ecosystem == "plain":
+        return tuple(map(int, text.split("."))) if _VERSION.fullmatch(text) else None
+    if ecosystem == "wren":
+        match = _WREN.fullmatch(text)
+        if not match:
+            return None
+        release, pre = match.groups()
+        identifiers = []
+        if pre is not None:
+            for token in pre.split("."):
+                if token.isdigit():
+                    if not re.fullmatch(_COMPONENT, token):
+                        return None
+                    identifiers.append((1, int(token)))
+                else:
+                    identifiers.append((0, token))
+        return tuple(map(int, release.split("."))), pre is None, tuple(identifiers)
+    if ecosystem == "heron":
+        match = _HERON.fullmatch(text)
+        if not match:
+            return None
+        epoch, release, suffix, n = match.groups()
+        parts = tuple(map(int, release.split(".")))
+        return int(epoch or 0), parts + (0,) * (5 - len(parts)), _SUFFIX.index(suffix), int(n or 0)
+    match = _CRANE.fullmatch(text)
+    if not match or re.search(r"[0-9]{10}", text):
         return None
-    major, minor, patch = text.split(".")
-    return int(major), int(minor), int(patch)
+    epoch, upstream, revision = match.groups()
+    return int(epoch or 0), _crane_key(upstream), _crane_key(revision or "0")
 
 
-def parse_version(s) -> tuple[int, int, int] | None:
-    """Return (major, minor, patch) for a valid §3 version string, else None.
-    Non-str input -> None. Max 9 digits per component, no leading zero (except "0")."""
-    # Reject non-strings and oversized inputs before they reach the cache.
-    return _numbers(s) if isinstance(s, str) and len(s) <= 29 else None
+def parse_version(s, ecosystem="plain") -> tuple | None:
+    """A hashable comparison key within this ecosystem, or None for invalid input."""
+    if not isinstance(s, str) or len(s) > 64 or ecosystem not in ECOSYSTEMS:
+        return None
+    return _numbers(s, ecosystem)
 
 
-def in_ranges(version: str, ranges: list[dict]) -> bool:
+def in_ranges(version: str, ranges: list[dict], ecosystem="plain") -> bool:
     """True when `version` is inside at least one range (§3 Ranges)."""
-    at = parse_version(version)
+    at = parse_version(version, ecosystem)
     if at is None:
         return False
     for interval in ranges:
         lo, hi = interval["introduced"], interval["fixed"]
-        if (lo is None or parse_version(lo) <= at) and (hi is None or at < parse_version(hi)):
+        if ((lo is None or parse_version(lo, ecosystem) <= at)
+                and (hi is None or at < parse_version(hi, ecosystem))):
             return True
     return False
 
 
-def valid_range(rng: dict) -> bool:
+def valid_range(rng: dict, ecosystem="plain") -> bool:
     """True when both bounds (if non-null) are valid versions and, when both are set,
     introduced < fixed. (Shape/unknown-key checks are the Builder's job.)"""
     if not isinstance(rng, dict) or rng.keys() != {"introduced", "fixed"}:
         return False
     lo, hi = rng["introduced"], rng["fixed"]
-    start, stop = parse_version(lo), parse_version(hi)
+    start, stop = parse_version(lo, ecosystem), parse_version(hi, ecosystem)
     if (lo is not None and start is None) or (hi is not None and stop is None):
         return False
     return start is None or stop is None or start < stop
