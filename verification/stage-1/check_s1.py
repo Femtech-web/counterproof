@@ -762,7 +762,8 @@ def idempotency():
     err(p1, 201)
     check(call("POST", "/plans", OPS, {"day": 11, "slots": 2}, key="P") == p1, "plan replay")
     # scan replay changes nothing
-    err(rel("libz", "1.1.0", day=11), 201)
+    err(call("POST", "/releases", "feed-2", {"package": "libz", "version": "1.1.0",
+                                             "day": 11}), 201)
     s1 = call("POST", "/deployments/d1/scans", SCAN,
               {"day": 11, "packages": [{"package": "libz", "version": "1.0.0"}]}, key="S")
     err(call("POST", "/deployments/d1/scans", SCAN,
@@ -804,6 +805,12 @@ def summary_model():
     advs = {}
     open_ = {}
     day = 0
+    acc = [0]
+
+    def ok(resp, status, code=None):
+        d = err(resp, status, code)
+        acc[0] = max(acc[0], day)
+        return d
 
     def vt(v):
         return tuple(int(x) for x in v.split("."))
@@ -848,12 +855,12 @@ def summary_model():
                   and e["version"] == deps[k[0]]["pk"][a["package"]]
                   and e["package"] == a["package"]
                   and e["exploited"] == (a["exploited_day"] is not None)
-                  and e["overdue"] == (day > m["fix_by"]), f"day {day}: {e} vs {m}")
+                  and e["overdue"] == (acc[0] > m["fix_by"]), f"day {day}: {e} vs {m}")
         s = summary()
-        want_s = {"day": day, "open_exposures": len(open_),
-                  "overdue": sum(day > m["fix_by"] for m in open_.values()),
+        want_s = {"day": acc[0], "open_exposures": len(open_),
+                  "overdue": sum(acc[0] > m["fix_by"] for m in open_.values()),
                   "exploited_open": sum(advs[k[1]]["exploited_day"] is not None for k in open_),
-                  "risk": sum(weight(k, day) for k in open_)}
+                  "risk": sum(weight(k, acc[0]) for k in open_)}
         check(s == want_s, f"day {day}: summary {s} want {want_s}")
 
     def validate_plan(p, slots):
@@ -898,7 +905,7 @@ def summary_model():
             v = ".".join(map(str, nv))
             if v in released[p]:
                 continue
-            err(rel(p, v, day=day), 201)
+            ok(rel(p, v, day=day), 201)
             released[p].append(v)
         # advisories
         for _ in range(rng.randint(0, 2)):
@@ -917,7 +924,7 @@ def summary_model():
             aid = f"A{len(advs):03d}"
             a = {"package": p, "ranges": [R(intro, fixed)], "severity": rng.randint(0, 100),
                  "exploited_day": None}
-            err(adv(aid, p, a["ranges"], sev=a["severity"], lik=rng.randint(0, 1000), day=day),
+            ok(adv(aid, p, a["ranges"], sev=a["severity"], lik=rng.randint(0, 1000), day=day),
                 201)
             advs[aid] = a
             for dep in deps:
@@ -927,7 +934,7 @@ def summary_model():
             aid = rng.choice(list(advs))
             r = call("POST", f"/advisories/{aid}/exploited", FEED, {"day": day})
             if advs[aid]["exploited_day"] is None:
-                err(r, 200)
+                ok(r, 200)
                 advs[aid]["exploited_day"] = day
             else:
                 err(r, 409, "already_exploited")
@@ -939,7 +946,7 @@ def summary_model():
                 body["criticality"] = rng.randint(1, 5)
             if rng.random() < 0.6 or "criticality" not in body:
                 body["windows"] = rng.sample(range(7), rng.randint(1, 3))
-            err(call("POST", f"/deployments/{dep}/changes", OPS, body), 200)
+            ok(call("POST", f"/deployments/{dep}/changes", OPS, body), 200)
             if "criticality" in body:
                 deps[dep]["crit"] = body["criticality"]
             if "windows" in body:
@@ -953,12 +960,12 @@ def summary_model():
                 else:
                     pk.pop(p, None)
             if pk != deps[dep]["pk"]:
-                err(scanl(dep, day, sorted(pk.items())), 200)
+                ok(scanl(dep, day, sorted(pk.items())), 200)
                 deps[dep]["pk"] = pk
                 refresh(dep)
         compare()
         slots = rng.choice([0, 1, 2, 3, 5, 8, 50])
-        p = err(call("POST", "/plans", OPS, {"day": day, "slots": slots}), 201)["plan"]
+        p = ok(call("POST", "/plans", OPS, {"day": day, "slots": slots}), 201)["plan"]
         plans += 1
         check(p["day"] == day and p["slots"] == slots, f"plan echo {p}")
         ups = validate_plan(p, slots)
@@ -969,7 +976,7 @@ def summary_model():
             touched.setdefault(u["deployment_id"], dict(deps[u["deployment_id"]]["pk"]))
             touched[u["deployment_id"]][u["package"]] = u["version"]
         for dep, pk in touched.items():
-            err(scanl(dep, day, sorted(pk.items())), 200)
+            ok(scanl(dep, day, sorted(pk.items())), 200)
             deps[dep]["pk"] = pk
             refresh(dep)
         compare()
