@@ -598,6 +598,80 @@ def policy_pass_over():
     err(rel("wren", "a", "2.0.0+other"), 409, "already_released")
 
 
+@chk
+def retry_rules_s2():
+    """§12 for yanks and freezes: same key+body replays (incl. refusals), different body or path
+    -> 409 idempotency_key_reuse, replay before stale_time, key length bounds."""
+    reset(fleet(n=2, windows=[list(range(7))]))
+    for v in ("1.0", "2.0"):
+        err(rel("heron", "k", v, day=3), 201)
+    yb = {"ecosystem": "heron", "package": "k", "version": "2.0", "day": 3}
+    y = call("POST", "/yanks", FEED, yb, key="K1")
+    err(y, 200)
+    err(call("POST", "/yanks", FEED, {**yb, "version": "1.0"}, key="K1"), 409,
+        "idempotency_key_reuse")
+    fb = {"deployment_id": "d1", "from": 3, "until": 4, "day": 3}
+    err(call("POST", "/freezes", OPS, fb, key="K1"), 201)  # keys scoped per caller
+    err(call("POST", "/releases", FEED, {"ecosystem": "heron", "package": "k", "version": "3.0",
+                                         "day": 3}, key="K1"), 409, "idempotency_key_reuse")
+    err(call("POST", "/freezes", OPS, {**fb, "until": 5}, key="K1"), 409, "idempotency_key_reuse")
+    # a refusal is replayed too
+    r1 = call("POST", "/yanks", FEED, {**yb, "version": "9.0"}, key="K2")
+    err(r1, 409, "unknown_release")
+    err(rel("heron", "k", "9.0", day=4), 201)
+    check(call("POST", "/yanks", FEED, {**yb, "version": "9.0"}, key="K2") == r1,
+          "refused yank not replayed")
+    fx = {"deployment_id": "dX", "from": 4, "until": 4, "day": 4}
+    f404 = call("POST", "/freezes", OPS, fx, key="K3")
+    err(f404, 404, "not_found")
+    check(call("POST", "/freezes", OPS, fx, key="K3") == f404,
+          "refused freeze not replayed")
+    # replay recognised before stale_time (day 3 < current 4)
+    check(call("POST", "/yanks", FEED, yb, key="K1") == y, "yank replay after time moved")
+    err(call("POST", "/yanks", FEED, {**yb, "version": "1.0"}, key="x" * 201), 422,
+        "validation_failed")
+    err(call("POST", "/yanks", FEED, {**yb, "version": "1.0", "day": 4}, key="x" * 200), 200)
+    err(call("POST", "/freezes", OPS, {**fb, "day": 4, "from": 4}, key=""), 422,
+        "validation_failed")
+
+
+@chk
+def crane_bounds_and_oldest():
+    """Range bounds invalid in their advisory's ecosystem -> 422; a plan upgrade closes the
+    exposure (oldest-closing is §14's baseline, not a rule; the world simulator checks the
+    stage-2 baseline loss); a numeric wren pre-release identifier is newer than alphanumeric."""
+    reset(fleet(n=2, windows=[list(range(7))]))
+    for bad in ("a1.0", "1.0-", "1.0_1", "1:", ":1.0", "1.0-1:2", "1234567890.0", "1.0 ", "-1"):
+        err(adv("CB", "crane", "c", [R(None, bad)]), 422, "validation_failed")
+        err(adv("CB", "crane", "c", [R(bad, None)]), 422, "validation_failed")
+    err(adv("CB", "crane", "c", [R("01.0", "1:0.1-001")]), 201)  # leading zeros allowed
+    err(adv("CW", "wren", "c", [R(None, "1.0.0-01")]), 422, "validation_failed")
+    err(adv("CW2", "wren", "c", [R(None, "1.0.0-rc..1")]), 422, "validation_failed")
+    err(adv("CH", "heron", "c", [R(None, "1.2.3.4.5.6")]), 422, "validation_failed")
+    err(adv("CH2", "heron", "c", [R(None, "1.0rc1.post1")]), 422, "validation_failed")
+    # oldest closing version (crane): 1.0-1 exposed below 1.0-3; releases 1.0-2 (not closing),
+    # 1.0-3, 1.0-4, 1.1 -> upgrade to 1.0-3
+    for v in ("1.0-1", "1.0-2", "1.1", "1.0-4", "1.0-3"):
+        err(rel("crane", "q", v), 201)
+    err(adv("Q1", "crane", "q", [R(None, "1.0-3")], sev=90), 201)
+    err(scan("d1", 0, [("crane", "q", "1.0-1")]), 200)
+    ups = plan(0, 1)["upgrades"]
+    # §14 is not a requirement: any closing released version is allowed (rules 2-3), but never
+    # 1.0-2, which stays inside the range
+    check(len(ups) == 1 and (ups[0]["package"], ups[0]["version"]) in
+          {("q", "1.0-3"), ("q", "1.0-4"), ("q", "1.1")}, f"closing crane version: {ups}")
+    # wren: numeric pre-release identifier is newer than alphanumeric: 1.0.0-rc.x < 1.0.0-rc.1
+    for v in ("1.0.0-rc.x", "1.0.0-rc.1", "1.0.0"):
+        err(rel("wren", "w", v), 201)
+    err(adv("W1", "wren", "w", [R(None, "1.0.0-rc.1")], sev=90), 201)
+    err(scan("d2", 0, [("wren", "w", "1.0.0-rc.x")]), 200)
+    check(any(e["advisory_id"] == "W1" for e in exposures(deployment_id="d2")),
+          "rc.x should be older than rc.1")
+    ups = plan(1, 2)["upgrades"]
+    wv = [u["version"] for u in ups if u["deployment_id"] == "d2"]
+    check(wv in (["1.0.0-rc.1"], ["1.0.0"]), f"closing wren version: {ups}")
+
+
 def main():
     global S1_BASE, CONTAINER
     ap = argparse.ArgumentParser()
