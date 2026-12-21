@@ -105,6 +105,31 @@ def run(n):
     print(f"{n} plans, {sum(counts)} replay checks: {counts[1]} valid, {counts[0]} invalid")
 
 
+def accepted_risk():
+    """A paid slot must target the unaccepted exposure even at zero weight."""
+    p = ("plain", "p")
+    deps = {"d": dict(packages={p: "1.0.0"}, windows=[0], criticality=2)}
+    releases = {p: ["1.0.0", "2.0.0", "3.0.0"]}
+    advisories = {}
+    for aid, fixed, severity in [("a", "2.0.0", 100), ("b", "3.0.0", 0)]:
+        advisories[aid] = dict(ecosystem="plain", package="p", likelihood=0, severity=severity,
+                               exploited_day=None, ranges=[dict(introduced=None, fixed=fixed)])
+    args = (0, 1, deps, releases, advisories)
+    rows = [dict(ecosystem="plain", package="p", deployment_id="d", advisory_id=aid,
+                 version="1.0.0", accepted_until=0, fix_by=7 if aid == "a" else 180)
+            for aid in advisories]
+    assert make_plan(*args, rows) == []
+    assert plan_valid(*args, rows, [])
+    rows[1]["accepted_until"] = None
+    assert not plan_valid(*args, rows, [])
+    expected = [dict(deployment_id="d", ecosystem="plain", package="p", version="3.0.0")]
+    assert make_plan(*args, rows) == expected
+    # No scan followed. A plan alone must not remove the old installation.
+    deps["d"]["windows"].append(1)
+    rows[0]["accepted_until"] = None
+    assert make_plan(1, *args[1:], rows) == expected
+
+
 def impossible_chain():
     """Many equivalent client versions, with no valid release at the end."""
     keys = [("plain", f"p{i}") for i in range(30)]
@@ -127,5 +152,6 @@ def impossible_chain():
 
 
 if __name__ == "__main__":
+    accepted_risk()
     impossible_chain()
     run(int(sys.argv[1]) if len(sys.argv) > 1 else 2000)
