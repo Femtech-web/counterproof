@@ -62,6 +62,11 @@ tbody tr:hover{background:#f8fbfb}
 .badge{padding:4px 10px;border-radius:20px;background:#def4ee;color:#006152;font-size:12px;font-weight:600}
 .exploited{color:#9c242d;background:#ffe7e9}
 .overdue{color:#804206;background:#ffefcf}
+#lookup{padding:16px 22px;margin-bottom:18px}
+#lookup label{width:auto}
+#lookup input{flex:0 1 210px}
+#revision{color:var(--muted);overflow-wrap:anywhere}
+.advisory{color:var(--teal);text-decoration:underline;text-underline-offset:3px;font:inherit;border:none;padding:0;min-height:26px;background:none}
 #empty{padding:32px;text-align:center;border-top:1px solid var(--rule)}
 @media(max-width:850px){
   .access{display:block;min-height:auto}.graph{display:none}
@@ -118,6 +123,12 @@ tbody tr:hover{background:#f8fbfb}
       <div><dt>Exploited</dt><dd data-testid="summary-exploited-open"></dd></div>
       <div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
     </dl>
+    <form id="lookup" class="panel">
+      <label for="aid">Advisory ID</label>
+      <input id="aid" required maxlength="64" pattern="[A-Za-z0-9_.:\-]+" autocomplete="off">
+      <button>Check status</button>
+      <output id="revision" for="aid" aria-live="polite"></output>
+    </form>
     <section class="panel">
       <div class="tools">
         <div><h2>Open exposures</h2><p id="count"></p></div>
@@ -129,7 +140,7 @@ tbody tr:hover{background:#f8fbfb}
         </div>
       </div>
       <div class="scroll"><table>
-        <thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by day</th><th>State</th></tr></thead>
+        <thead><tr><th>Deployment</th><th>Advisory</th><th>Package</th><th>Version</th><th>Fix by day</th><th>Accepted until day</th><th>State</th></tr></thead>
         <tbody id="rows" data-testid="exposures"></tbody>
       </table></div>
       <p id="empty" hidden>No open exposures in this view.</p>
@@ -142,6 +153,7 @@ const byId = id => document.getElementById(id);
 const token = byId("token"), eco = byId("eco"), fleet = byId("fleet"), rows = byId("rows");
 let request = 0;
 function clearFleet() {
+  byId("aid").value = byId("revision").textContent = "";
   fleet.hidden = true;
   rows.replaceChildren();
   document.querySelectorAll("dd").forEach(node => node.textContent = "");
@@ -164,10 +176,19 @@ function render(summary, page) {
       return td;
     }
     cell(e.deployment_id);
-    cell(e.advisory_id);
+    const link = document.createElement("button");
+    link.className = "advisory";
+    link.textContent = e.advisory_id;
+    link.addEventListener("click", () => {
+      byId("aid").value = e.advisory_id;
+      byId("lookup").requestSubmit();
+      byId("aid").focus();
+    });
+    cell("").append(link);
     cell(e.ecosystem + " " + e.package, "package");
     cell(e.version, "version");
     cell(e.fix_by, "due");
+    cell(e.accepted_until ?? "—", "accepted-until");
     const state = e.exploited ? "exploited" : e.overdue ? "overdue" : "open";
     cell(state, "state").className = "state";
     const badge = document.createElement("span");
@@ -185,6 +206,55 @@ function render(summary, page) {
   byId("refresh").hidden = false;
   fleet.hidden = false;
 }
+function accessOptions() {
+  // Fetch takes header bytes. Match the service's UTF-8 decoding for
+  // non-Latin-1 tokens and let the server reject invalid header input.
+  let value = token.value;
+  if (/[^\x00-\xff]/.test(value)) {
+    value = Array.from(new TextEncoder().encode(value), byte => String.fromCharCode(byte)).join("");
+  }
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) value = "";
+  return {headers: {Authorization: "Bearer " + value}, cache: "no-store"};
+}
+async function readRecord(response) {
+  // Preserve the decimal spelling of integer days beyond Number.MAX_SAFE_INTEGER.
+  return JSON.parse(await response.text(),
+    (key, value, context) => typeof value === "number" && context ? context.source : value);
+}
+let lookup = 0;
+byId("aid").addEventListener("input", () => {
+  ++lookup;
+  byId("revision").textContent = "";
+});
+byId("lookup").addEventListener("submit", async event => {
+  event.preventDefault();
+  const serial = ++lookup, generation = request;
+  const output = byId("revision"), aid = byId("aid").value;
+  output.textContent = "Checking…";
+  try {
+    const response = await fetch("/advisories/" + encodeURIComponent(aid), accessOptions());
+    const data = await readRecord(response);
+    if (generation !== request || serial !== lookup) return;
+    if (response.status === 401 || response.status === 403) {
+      clearFleet();
+      byId("error").hidden = false;
+      return;
+    }
+    if (response.status === 404) {
+      output.textContent = "Advisory not found.";
+      return;
+    }
+    if (!response.ok) throw new Error();
+    const a = data.advisory;
+    output.textContent = [
+      a.withdrawn_day == null ? "Active" : "Withdrawn on day " + a.withdrawn_day,
+      "Published on day " + a.published_day,
+      a.amended_day == null ? "No amendments" : "Amended on day " + a.amended_day
+    ].join(" · ");
+  } catch {
+    if (generation === request && serial === lookup) output.textContent = "Could not read advisory.";
+  }
+});
 async function load() {
   const id = ++request;
   byId("error").hidden = true;
@@ -192,14 +262,8 @@ async function load() {
   status.hidden = false;
   status.textContent = "Reading fleet…";
   try {
-    // Fetch takes header bytes. Match the service's UTF-8 decoding for
-    // non-Latin-1 tokens and let the server reject invalid header input.
-    let value = token.value;
-    if (/[^\x00-\xff]/.test(value)) {
-      value = Array.from(new TextEncoder().encode(value), byte => String.fromCharCode(byte)).join("");
-    }
-    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(value)) value = "";
-    const options = {headers: {Authorization: "Bearer " + value}, cache: "no-store"};
+    const options = accessOptions();
+    byId("revision").textContent = "";
     const path = "/exposures?limit=50" + (eco.value ? "&ecosystem=" + encodeURIComponent(eco.value) : "");
     const responses = await Promise.all([fetch("/summary", options), fetch(path, options)]);
     if (id !== request) return;
@@ -210,9 +274,7 @@ async function load() {
       return;
     }
     if (responses.some(r => !r.ok)) throw new Error("Fleet unavailable");
-    // Preserve the decimal spelling of integer days beyond Number.MAX_SAFE_INTEGER.
-    const data = await Promise.all(responses.map(async r => JSON.parse(await r.text(),
-      (key, value, context) => typeof value === "number" && context ? context.source : value)));
+    const data = await Promise.all(responses.map(readRecord));
     if (id !== request) return;
     render(...data);
     status.hidden = true;
