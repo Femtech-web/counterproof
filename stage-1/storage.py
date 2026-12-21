@@ -11,6 +11,7 @@ import json
 import sqlite3
 import zlib
 
+import domain
 from fleet import Fleet
 import validation as v
 
@@ -47,6 +48,47 @@ def execute(fleet, action, target, body):
     except v.Error as exc:
         status, result = exc.response()
     return status, v.encode(result)
+
+
+def restore_plan(fleet, body, result):
+    """Validate a historical decision by the plan rules, independently of policy."""
+    day, slots = body["day"], body["slots"]
+    v.require(day >= fleet.day and day not in fleet.planned)
+    v.fields(result, ("plan",))
+    plan = result["plan"]
+    v.fields(plan, ("day", "slots", "upgrades"))
+    v.require(type(plan["day"]) is int and type(plan["slots"]) is int)
+    v.require(plan["day"] == day and plan["slots"] == slots)
+    upgrades = plan["upgrades"]
+    v.require(isinstance(upgrades, list) and len(upgrades) <= slots)
+    chosen = set()
+    for entry in upgrades:
+        v.fields(entry, ("deployment_id", "package", "version"))
+        did, pkg, version = entry["deployment_id"], entry["package"], entry["version"]
+        dep = fleet.deployments.get(did)
+        v.require(dep and day % 7 in dep["windows"] and pkg in dep["packages"])
+        v.require(version in fleet.releases[pkg] and (did, pkg) not in chosen)
+        v.require(domain.parse_version(version) > domain.parse_version(dep["packages"][pkg]))
+        chosen.add((did, pkg))
+    if len(chosen) < slots:
+        # A spare slot is legal only if no other eligible upgrade could fix
+        # an open advisory. Deployments often share a package and version.
+        checked = set()
+        for did, entries in fleet.open.items():
+            if day % 7 not in fleet.deployments[did]["windows"]:
+                continue
+            for aid, entry in entries.items():
+                pkg, current = entry["package"], entry["version"]
+                if (did, pkg) in chosen or (aid, current) in checked:
+                    continue
+                checked.add((aid, current))
+                ranges = fleet.advisories[aid]["ranges"]
+                for version in fleet.releases[pkg]:
+                    if domain.parse_version(version) > domain.parse_version(current):
+                        v.require(domain.in_ranges(version, ranges))
+    fleet.planned.add(day)
+    fleet.day = day
+    fleet.cached_summary = None
 
 
 class Store:
@@ -91,9 +133,13 @@ class Store:
                 action, target = write_route(path)
                 check_target(candidate, action, target)
                 v.mutation(action, body)
-                actual, response = execute(candidate, action, target, body)
-                v.require(type(status) is int and actual == status and response == v.encode(result))
-                self.insert(WRITERS[action], key, v.encode([path, body]), actual, response)
+                v.require(type(status) is int)
+                response = v.encode(result)
+                if action == "plans" and status == 201:
+                    restore_plan(candidate, body, result)
+                else:
+                    v.require((status, response) == execute(candidate, action, target, body))
+                self.insert(WRITERS[action], key, v.encode([path, body]), status, response)
         self.fleet = candidate
 
     def insert(self, caller, key, request, status, response):
