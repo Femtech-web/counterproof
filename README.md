@@ -6,7 +6,7 @@ independently verify a service one stage at a time, and nothing is accepted on i
 **Track:** Exposure · **Event:** Starfield Labs × BAND · Dark Factory Hackathon 2026 ·
 **Team:** Adeyemi Femi (`@bossfemzy10`)
 
-Demo video: YouTube link to be added · [Presentation (PDF)](docs/counterproof-presentation.pdf) ·
+[Demo video (4:24)](https://youtu.be/H1eHKu6vpSI) · [Presentation (PDF)](docs/counterproof-presentation.pdf) ·
 [Factory design: `FACTORY.md`](FACTORY.md) · [Mandates](mandates/)
 
 ---
