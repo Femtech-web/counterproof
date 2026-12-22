@@ -7,7 +7,8 @@ independently verify a service one stage at a time, and nothing is accepted on i
 **Team:** Adeyemi Femi (`@bossfemzy10`)
 
 [Demo video (4:24)](https://youtu.be/H1eHKu6vpSI) · [Presentation (PDF)](docs/counterproof-presentation.pdf) ·
-[Factory design: `FACTORY.md`](FACTORY.md) · [Mandates](mandates/)
+[Factory design: `FACTORY.md`](FACTORY.md) · [Mandates](mandates/) ·
+[Build story: “Nothing ships on its author’s word”](https://stories.femdev.site/stories/counterproof)
 
 ---
 
