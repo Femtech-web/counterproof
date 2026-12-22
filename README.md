@@ -18,17 +18,21 @@ Demo video: YouTube link to be added · [Presentation (PDF)](docs/counterproof-p
 | **1** | fleet, feed, scans, exposures, daily plan | `ba1b105` | stage 1 claimed | 33/33 | 51/51 | **0.64×** |
 | **2** | four version ecosystems, shared slots, freezes, yanks, the dashboard | `b5fd903` | 8/8 · 12/12, stage 2 claimed | 16/16, + 33/33 regression | 26/26 | **0.79×** |
 | **3** | release dependencies, reading the past (`as_of`) | `afb8e61` | 8/8 · 12/12 · 6/6, stage 3 claimed | 17/17, + 16/16 and 33/33 regression | 31/32, 1 blocked | **0.51×** |
+| **4** | amended and withdrawn advisories, late exploit flags, late scans, reading what was known (`known`), accepted risk, failed upgrades | `8b9a259` | 8/8 · 12/12 · 6/6 · 6/6, stage 4 claimed | 22/22 + 3 probes, + 17/17, 16/16 and 32/32 regression | 41/41 | **0.37×** |
 
-**Known limitation:** in stage 3, importing a full-volume state within the 10 s limit could not be
-confirmed (the Verifier measured 9.50 s at a third of full volume), so that ledger row is marked
-blocked, not verified. Stage 4 was not attempted.
+**All four stages are complete.** The one open item is in stage 3: importing a full-volume state
+within the 10 s limit could not be confirmed (the Verifier measured 9.50 s at a third of full
+volume), so that ledger row is marked blocked, not verified. In stage 4 the Verifier measured an
+import of 12,990 events at 7.38 s; full volume was not reproduced there either.
 
-\*Two test quarters per stage from the kit's own simulator, run by the Verifier. The judges' held
-quarters are not in the kit, so these are directional.
+\*Quarter loss against the Verifier's own build of each stage's starting policy, on the kit's own
+simulator: two quarters each for stages 1 and 2, six across three profiles for stage 3, eight
+across four profiles for stage 4. The judges' held quarters are not in the kit, so these are
+directional.
 
-Every stage folder also fails the next stage's suite, which is what lets it claim its own stage.
-All code under `stage-*/` and `verification/` was written and committed by the seats in the
-Band rooms, under their own Git identities.
+Every folder below stage 4 also fails the next stage's suite, which is what lets it claim its own
+stage. All code under `stage-*/` and `verification/` was written and committed by the seats in
+the Band rooms, under their own Git identities.
 
 ## Why Counterproof
 
@@ -117,6 +121,15 @@ All of these are visible in the room logs:
 - **Blocked, not passed.** When the Verifier could not confirm the full-volume import limit in
   time, it marked that requirement blocked rather than passing it, and the Coordinator recorded it
   as a known limitation.
+- **A timeout caught before hand-in.** In stage 4 the Specialist committed a load benchmark
+  (300 deployments over 180 days, 300 late scans, then 50 simultaneous reads of past days). Run by
+  both implementers, it showed 45 of 50 reads over the 1 s limit, some taking up to 8.8 s. The
+  Builder indexed opening days and severity, and at `607882a` no read went over (worst 114 ms in
+  the Builder's run, 513 ms in the Verifier's 2-CPU container).
+- **Edge cases named before integration.** The Coordinator asked for two cases the specification
+  implies but does not spell out: a backdated exploit flag must raise risk on the earlier days it
+  covers, and a late scan that moves an exposure's opening day must move its fix-by day too. The
+  Builder confirmed both over HTTP and the Specialist confirmed them against an independent oracle.
 
 ## Check every claim yourself
 
@@ -131,7 +144,7 @@ python -m harness run --track exposure --repo /path/to/counterproof --all --mode
 ```
 
 - **Who wrote what:** `git log --format='%an  %s'` shows every seat's commits. Work item IDs in
-  the messages (`S2-B1`, `S2-V3`…) match the handoffs in the room files.
+  the messages (`S2-B1`, `S4-V1`…) match the handoffs in the room files.
 - **What was verified:** `verification/stage-N/LEDGER.md` lists each requirement with its status at
   an exact SHA, next to the Verifier's own checks.
 - **What it cost:** `usage.json` holds the token counts per model, from `python -m harness usage`.
@@ -139,7 +152,7 @@ python -m harness run --track exposure --repo /path/to/counterproof --all --mode
 ## Run it
 
 ```sh
-cd stage-3
+cd stage-4
 docker build -t exposure . && docker run --name exposure -e PORT=8080 -p 8080:8080 exposure
 curl http://localhost:8080/health
 ```
@@ -153,9 +166,9 @@ Then open `http://localhost:8080/dashboard` and enter the operations token. Each
 |---|---|
 | [`FACTORY.md`](FACTORY.md) | The factory in full: setup, design choices and their costs, failure handling, measured time and spend, every human action |
 | [`mandates/`](mandates/) | One generic mandate per seat |
-| [`room-1.json`](room-1.json) · [`room-2.json`](room-2.json) · [`room-3.json`](room-3.json) | The three Band rooms (stage 1 and the start of stage 2; the rest of stage 2; stage 3), each downloaded unchanged as a full transcript |
+| [`room-1.json`](room-1.json) · [`room-2.json`](room-2.json) · [`room-3.json`](room-3.json) · [`room-4.json`](room-4.json) | The four Band rooms (stage 1 and the start of stage 2; the rest of stage 2; stage 3; stage 4), each downloaded unchanged as a full transcript |
 | [`usage.json`](usage.json) | Tokens per model for the judged seats |
-| [`stage-1/`](stage-1/) · [`stage-2/`](stage-2/) · [`stage-3/`](stage-3/) | One complete service per stage, each with its own `Dockerfile`, `RUN.md` and source |
+| [`stage-1/`](stage-1/) · [`stage-2/`](stage-2/) · [`stage-3/`](stage-3/) · [`stage-4/`](stage-4/) | One complete service per stage, each with its own `Dockerfile`, `RUN.md` and source |
 | [`verification/`](verification/) | The Verifier's requirement ledgers and independent checks |
 | [`docs/`](docs/) | The presentation and the README diagrams (`docs/diagrams/diagrams.html` is their source) |
 
@@ -163,22 +176,23 @@ Then open `http://localhost:8080/dashboard` and enter the operations token. Each
 
 | | Total |
 |---|---|
-| Delivery time (first to last seat message, summed over the rooms) | 2 h 14 min 47 s |
-| Commits by the seats | 47 (Verifier 18, Specialist 14, Builder 12, Coordinator 3) |
-| Human messages in the rooms | 3, one dispatch per room |
-| `claude-opus-5-5` (Coordinator, Verifier) | 306,486 output tokens · about $22.93 at list price |
-| `gpt-6.3-astra` (Builder, Specialist) | 143,225 output tokens · about $31.46 at `gpt-6.2-astra` list price |
+| Delivery time (first to last seat message, summed over the rooms) | 3 h 28 min 37 s |
+| Commits by the seats | 60 (Verifier 22, Specialist 19, Builder 15, Coordinator 4) |
+| Human messages in the rooms | 4, one dispatch per room |
+| `claude-opus-5-5` (Coordinator, Verifier) | 430,567 output tokens · about $31.21 at list price |
+| `gpt-6.3-astra` (Builder, Specialist) | 184,315 output tokens · about $42.61 at `gpt-6.2-astra` list price |
 
 Both providers were used through subscriptions; the dollar figures are list-price equivalents.
 Per-room figures are in [`FACTORY.md`](FACTORY.md#costs-and-time).
 
 ## Notes
 
-- **Several rooms.** The band worked one room per dispatch. The first room stopped mid-stage 2
+- **Four rooms.** The band worked one room per dispatch. The first room stopped mid-stage 2
   when the seats reached their model-provider usage limits; later rooms picked up from the band's
   own commits. Each room's only human message is its dispatch.
-- **Human actions outside the rooms** (a runtime restart before any seat had spoken, an account
-  switch after a usage limit, a lower effort setting between rooms) are all listed in
+- **Human actions outside the rooms** (a runtime restart before any seat had spoken, account
+  switches after usage limits, a lower effort setting between rooms, setting aside an
+  uncommitted edit before room 4) are all listed in
   [`FACTORY.md`](FACTORY.md#human-input-during-the-judged-run).
 - The Claude Code seats added their default `Co-Authored-By: Claude` trailer to their commits,
   which is why GitHub lists Claude as a contributor.

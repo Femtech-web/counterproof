@@ -1,24 +1,24 @@
 {
   "workspace": "/Users/mac/band-factory",
-  "sessions": 12,
+  "sessions": 16,
   "models": {
     "claude-opus-5-5": {
-      "input": 940,
-      "cache_write": 1476532,
-      "cache_read": 47044877,
-      "output": 306486,
+      "input": 1268,
+      "cache_write": 1850344,
+      "cache_read": 66711229,
+      "output": 430567,
       "first": "2026-12-21T14:47:49.794Z",
-      "last": "2026-12-21T22:31:15.177Z",
-      "sessions": 6
+      "last": "2026-12-22T00:45:19.670Z",
+      "sessions": 8
     },
     "gpt-6.3-astra": {
-      "input": 724430,
+      "input": 1098909,
       "cache_write": 0,
-      "cache_read": 49845840,
-      "output": 143225,
+      "cache_read": 66117216,
+      "output": 184315,
       "first": "2026-12-21T14:49:00.245Z",
-      "last": "2026-12-21T22:31:04.125Z",
-      "sessions": 6
+      "last": "2026-12-22T00:45:18.771Z",
+      "sessions": 8
     }
   }
 }
