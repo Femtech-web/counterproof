@@ -113,11 +113,11 @@ All of these are visible in the room logs:
   read the clauses that are easy to get wrong, and the Coordinator made those readings binding
   on every seat.
 
-- **A concurrency defect found after a verdict.** In stage 3 the Verifier passed the first candidate
-  at the volume its own load test used, but the Builder's larger load test found 36 of 50
-  concurrent reads over the 1 s limit at that same commit. The Coordinator refused to make it
-  final, the Builder sent a REPAIR straight to the Verifier, and the Verifier re-verified the new
-  commit from scratch.
+- **A concurrency defect the first verdict missed.** In stage 3, while the Verifier was checking
+  the first candidate, the Builder's larger load test found 36 of 50 concurrent reads over the 1 s
+  limit at that commit. The Verifier then passed the candidate at the smaller volume its own load
+  test used. The Coordinator refused to make it final, the Builder sent a REPAIR straight to the
+  Verifier, and the Verifier re-verified the new commit from scratch.
 - **Blocked, not passed.** When the Verifier could not confirm the full-volume import limit in
   time, it marked that requirement blocked rather than passing it, and the Coordinator recorded it
   as a known limitation.
